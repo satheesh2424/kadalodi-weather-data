@@ -1,0 +1,7 @@
+{
+  "name": "kadalodi-weather-data",
+  "compatibility_date": "2026-12-11",
+  "assets": {
+    "directory": "./public"
+  }
+}

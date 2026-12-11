@@ -1,0 +1,36 @@
+name: Update Global & Regional Wind Data (Every 3 Hours)
+
+on:
+  schedule:
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-wind:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Generate global & regional wind grid JSON
+        run: python3 scripts/generate_wind_data.py
+
+      - name: Commit and push updated wind data
+        run: |
+          git config user.name "kadalodi-bot"
+          git config user.email "bot@kadalodi.local"
+          git add public/global_wind_uv.json public/_headers
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "chore: update 3-hourly global wind grid"
+            git push
+          fi

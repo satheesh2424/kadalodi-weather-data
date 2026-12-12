@@ -8,15 +8,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: kadalodi-wind-data-update
+  cancel-in-progress: false
+
 jobs:
   update-wind:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
@@ -27,10 +31,17 @@ jobs:
         run: |
           git config user.name "kadalodi-bot"
           git config user.email "bot@kadalodi.local"
+          cp public/global_wind_uv.json /tmp/global_wind_uv.json
+          cp public/_headers /tmp/_headers
+          git fetch origin main
+          git reset --hard origin/main
+          mkdir -p public
+          cp /tmp/global_wind_uv.json public/global_wind_uv.json
+          cp /tmp/_headers public/_headers
           git add public/global_wind_uv.json public/_headers
           if git diff --staged --quiet; then
             echo "No changes to commit"
           else
             git commit -m "chore: update 3-hourly global wind grid"
-            git push
+            git push origin main
           fi

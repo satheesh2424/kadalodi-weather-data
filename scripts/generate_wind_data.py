@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import math
 import os
@@ -6,14 +7,18 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-# 1. THREE-SERVER REDUNDANT SOURCE CHAIN (Primary -> Secondary Mirror -> Independent Model)
-WEATHER_SERVERS = [
+# 1. TRUE MULTI-PROVIDER REDUNDANT SOURCE CHAIN
+# Primary & Secondary: Open-Meteo (NOAA GFS & DWD ICON)
+# Tertiary Independent Backup: Norwegian Meteorological Institute (api.met.no - completely separate infrastructure)
+OPEN_METEO_SERVERS = [
     ("NOAA GFS", "https://api.open-meteo.com/v1/gfs"),
-    ("Open-Meteo Auto", "https://api.open-meteo.com/v1/forecast"),
     ("DWD ICON", "https://api.open-meteo.com/v1/dwd-icon"),
 ]
+
+MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
+MET_NO_USER_AGENT = "KadalodiMarineNav/1.0 (https://github.com/satheesh2424/kadalodi-weather-data)"
 
 # Target grids matching Kadalodi RegionalWindService constants
 GLOBAL_LAT_MIN, GLOBAL_LAT_STEP, GLOBAL_NUM_LAT = -85.0, 2.5, 69   # 9,936 pts
@@ -24,6 +29,7 @@ REG_LON_MIN, REG_LON_STEP, REG_NUM_LON = 45.0, 0.5, 121
 
 FORECAST_DAYS = 5
 STEP_HOURS = 3
+TARGET_STEPS = 40
 MIN_REQUIRED_STEPS = 32
 MIN_VALID_FILE_BYTES = 400 * 1024  # 400 KB minimum file size guard
 
@@ -42,47 +48,145 @@ def _post_open_meteo(base_url, payload_dict, timeout=45):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def fetch_batch_from_server(server_name, base_url, lats, lons, retries=2):
-    lat_str = ",".join(f"{x:.2f}" for x in lats)
-    lon_str = ",".join(f"{x:.2f}" for x in lons)
+def fetch_open_meteo_chunked(server_name, base_url, lats, lons, chunk_size=150, retries=2):
+    all_items = []
+    total_chunks = (len(lats) + chunk_size - 1) // chunk_size
 
-    base_params = {
-        "latitude": lat_str,
-        "longitude": lon_str,
-        "hourly": "wind_speed_10m,wind_direction_10m",
-        "wind_speed_unit": "kmh",
-        "forecast_days": str(FORECAST_DAYS),
-        "timezone": "UTC",
-    }
+    for chunk_idx in range(total_chunks):
+        start = chunk_idx * chunk_size
+        end = min(len(lats), start + chunk_size)
+        c_lats = lats[start:end]
+        c_lons = lons[start:end]
 
-    for attempt in range(1, retries + 1):
-        try:
-            # Try native 3-hourly resolution first
-            params_3h = dict(base_params, temporal_resolution="hourly_3")
+        base_params = {
+            "latitude": ",".join(f"{x:.2f}" for x in c_lats),
+            "longitude": ",".join(f"{x:.2f}" for x in c_lons),
+            "hourly": "wind_speed_10m,wind_direction_10m",
+            "wind_speed_unit": "kmh",
+            "forecast_days": str(FORECAST_DAYS),
+            "timezone": "UTC",
+        }
+
+        chunk_data = None
+        for attempt in range(1, retries + 1):
             try:
-                data = _post_open_meteo(base_url, params_3h)
+                params_3h = dict(base_params, temporal_resolution="hourly_3")
+                try:
+                    data = _post_open_meteo(base_url, params_3h)
+                except urllib.error.HTTPError as http_err:
+                    if http_err.code == 400:
+                        raw_1h = _post_open_meteo(base_url, base_params)
+                        for item in raw_1h:
+                            h = item["hourly"]
+                            h["time"] = h["time"][::3]
+                            h["wind_speed_10m"] = h["wind_speed_10m"][::3]
+                            h["wind_direction_10m"] = h["wind_direction_10m"][::3]
+                        data = raw_1h
+                    else:
+                        raise
+
+                if isinstance(data, list) and len(data) == len(c_lats):
+                    chunk_data = data
+                    break
+                raise RuntimeError(f"Unexpected chunk length from {server_name}")
             except urllib.error.HTTPError as http_err:
-                if http_err.code == 400:
-                    # Fallback to 1-hourly and slice every 3rd hour if model lacks hourly_3
-                    raw_1h = _post_open_meteo(base_url, base_params)
-                    for item in raw_1h:
-                        h = item["hourly"]
-                        h["time"] = h["time"][::3]
-                        h["wind_speed_10m"] = h["wind_speed_10m"][::3]
-                        h["wind_direction_10m"] = h["wind_direction_10m"][::3]
-                    data = raw_1h
+                if http_err.code == 429:
+                    retry_after = http_err.headers.get("Retry-After")
+                    wait_sec = int(retry_after) + 3 if (retry_after and retry_after.isdigit()) else 65
+                    print(
+                        f"[{server_name}] Chunk {chunk_idx+1}/{total_chunks} hit HTTP 429. "
+                        f"Waiting {wait_sec}s for rate limit reset...",
+                        file=sys.stderr,
+                    )
+                    if attempt < retries:
+                        time.sleep(wait_sec)
                 else:
-                    raise
+                    print(f"[{server_name}] Chunk {chunk_idx+1} HTTP {http_err.code}", file=sys.stderr)
+                    if attempt < retries:
+                        time.sleep(10 * attempt)
+            except Exception as exc:
+                print(f"[{server_name}] Chunk {chunk_idx+1} attempt {attempt} failed: {exc}", file=sys.stderr)
+                if attempt < retries:
+                    time.sleep(10 * attempt)
 
-            if isinstance(data, list) and len(data) == len(lats):
-                return data
-            raise RuntimeError(f"Unexpected response length from {server_name}")
-        except Exception as exc:
-            print(f"[{server_name}] Attempt {attempt}/{retries} failed: {exc}", file=sys.stderr)
-            if attempt < retries:
-                time.sleep(8 * attempt)
+        if chunk_data is None:
+            raise RuntimeError(f"{server_name} failed on chunk {chunk_idx+1}/{total_chunks}")
 
-    raise RuntimeError(f"Server {server_name} failed after {retries} attempts")
+        all_items.extend(chunk_data)
+        if chunk_idx + 1 < total_chunks:
+            time.sleep(2.5)
+
+    return all_items
+
+
+def _parse_iso_utc(ts_str):
+    clean = ts_str.strip()
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    elif "+" not in clean[10:] and "-" not in clean[10:]:
+        clean = clean + "+00:00"
+    return datetime.fromisoformat(clean).astimezone(timezone.utc)
+
+
+def fetch_met_norway_grid(lats, lons, target_dts):
+    def fetch_one(idx_lat_lon):
+        idx, lat, lon = idx_lat_lon
+        url = f"{MET_NO_URL}?lat={lat:.2f}&lon={lon:.2f}"
+        req = urllib.request.Request(url, headers={"User-Agent": MET_NO_USER_AGENT})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        ts_list = payload["properties"]["timeseries"]
+        parsed_pts = []
+        for entry in ts_list:
+            dt = _parse_iso_utc(entry["time"])
+            det = entry["data"]["instant"]["details"]
+            spd_ms = det.get("wind_speed")
+            deg = det.get("wind_from_direction")
+            if spd_ms is not None and deg is not None:
+                parsed_pts.append((dt.timestamp(), float(spd_ms) * 3.6, float(deg)))
+
+        if not parsed_pts:
+            raise RuntimeError(f"Empty MET Norway timeseries at ({lat}, {lon})")
+
+        out_spds = []
+        out_dirs = []
+        for t_dt in target_dts:
+            t_sec = t_dt.timestamp()
+            # Find surrounding points for temporal interpolation
+            prev_p = parsed_pts[0]
+            next_p = parsed_pts[-1]
+            for p in parsed_pts:
+                if p[0] <= t_sec:
+                    prev_p = p
+                if p[0] >= t_sec:
+                    next_p = p
+                    break
+            if next_p[0] <= prev_p[0]:
+                out_spds.append(prev_p[1])
+                out_dirs.append(prev_p[2])
+            else:
+                w = (t_sec - prev_p[0]) / (next_p[0] - prev_p[0])
+                spd = prev_p[1] * (1.0 - w) + next_p[1] * w
+                # Circular angle interpolation
+                diff = ((next_p[2] - prev_p[2] + 540.0) % 360.0) - 180.0
+                deg = (prev_p[2] + diff * w) % 360.0
+                out_spds.append(spd)
+                out_dirs.append(deg)
+
+        return idx, {
+            "hourly": {
+                "time": [d.strftime("%Y-%m-%dT%H:%M") for d in target_dts],
+                "wind_speed_10m": out_spds,
+                "wind_direction_10m": out_dirs,
+            }
+        }
+
+    results = [None] * len(lats)
+    tasks = [(i, lats[i], lons[i]) for i in range(len(lats))]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        for idx, item in pool.map(fetch_one, tasks):
+            results[idx] = item
+    return results
 
 
 def speed_dir_to_uv_nullable(speed_kmh, dir_deg):
@@ -101,10 +205,9 @@ def speed_dir_to_uv_nullable(speed_kmh, dir_deg):
     return (-spd * math.sin(rad), -spd * math.cos(rad))
 
 
-# 2. TEMPORAL & SPATIAL INTERPOLATION (Prevents null API values from becoming fake 0 km/h)
+# 2. TEMPORAL & SPATIAL INTERPOLATION
 def build_interpolated_uv_series(raw_items, num_steps, n_lat, n_lon):
     num_pts = len(raw_items)
-    # grid[t][i] -> (u, v) or None
     grid = [[None] * num_pts for _ in range(num_steps)]
 
     for i, item in enumerate(raw_items):
@@ -115,7 +218,6 @@ def build_interpolated_uv_series(raw_items, num_steps, n_lat, n_lon):
         for t in range(limit):
             grid[t][i] = speed_dir_to_uv_nullable(spds[t], dirs[t])
 
-    # Pass A: Temporal linear interpolation along time axis for each grid point
     interpolated_count = 0
     for i in range(num_pts):
         for t in range(num_steps):
@@ -136,7 +238,6 @@ def build_interpolated_uv_series(raw_items, num_steps, n_lat, n_lon):
                 grid[t][i] = grid[next_t][i]
                 interpolated_count += 1
 
-    # Pass B: Spatial neighbor fallback if any single coordinate had nulls across all steps
     for t in range(num_steps):
         for r in range(n_lat):
             for c in range(n_lon):
@@ -210,12 +311,10 @@ def bilinear_resample(
 
 # 3. MULTI-STAGE VALIDATION + DATA QUALITY GUARD
 def run_data_quality_guard(doc, staged_file_path):
-    # Stage A: File size check (blocks empty or truncated files)
     file_size = os.path.getsize(staged_file_path)
     if file_size < MIN_VALID_FILE_BYTES:
         raise RuntimeError(f"GUARD FAILED: Staged file too small ({file_size} bytes < {MIN_VALID_FILE_BYTES})")
 
-    # Stage B: Completeness & schema check
     times = doc.get("timesUtc") or []
     if len(times) < MIN_REQUIRED_STEPS:
         raise RuntimeError(f"GUARD FAILED: Insufficient forecast steps ({len(times)} < {MIN_REQUIRED_STEPS})")
@@ -228,7 +327,6 @@ def run_data_quality_guard(doc, staged_file_path):
     if len(g_steps) != len(times) or len(r_steps) != len(times):
         raise RuntimeError("GUARD FAILED: Step count mismatch between timesUtc and grid arrays")
 
-    # Stage C: Physical bounds, Anti-Dead-Ocean (All-Zeros), and Spatial Continuity checks
     check_indices = [0, len(times) // 2, len(times) - 1]
     for t in check_indices:
         gu = g_steps[t]["u10"]
@@ -244,9 +342,7 @@ def run_data_quality_guard(doc, staged_file_path):
         zero_count = 0
         speed_sum = 0.0
         for idx in range(expected_g_len):
-            u_kmh = gu[idx] / 10.0
-            v_kmh = gv[idx] / 10.0
-            spd = math.hypot(u_kmh, v_kmh)
+            spd = math.hypot(gu[idx] / 10.0, gv[idx] / 10.0)
             if not math.isfinite(spd) or spd > 250.0:
                 raise RuntimeError(f"GUARD FAILED: Impossible global wind speed {spd:.1f} km/h at step {t}")
             if gu[idx] == 0 and gv[idx] == 0:
@@ -261,7 +357,6 @@ def run_data_quality_guard(doc, staged_file_path):
         if not (5.0 <= mean_global_spd <= 85.0):
             raise RuntimeError(f"GUARD FAILED: Abnormal global mean wind speed ({mean_global_spd:.1f} km/h)")
 
-        # Regional Indian Ocean continuity check
         reg_spd_sum = 0.0
         for idx in range(expected_r_len):
             spd = math.hypot(ru[idx] / 10.0, rv[idx] / 10.0)
@@ -279,33 +374,34 @@ def run_data_quality_guard(doc, staged_file_path):
 
 
 def main():
-    g_src_lat_min, g_src_lat_step, g_src_nlat = -85.0, 10.0, 18
-    g_src_lon_min, g_src_lon_step, g_src_nlon = -180.0, 10.0, 36
+    # Optimized source grids (579 points total) to stay well within Open-Meteo rate limits
+    g_src_lat_min, g_src_lat_step, g_src_nlat = -85.0, 17.0, 11
+    g_src_lon_min, g_src_lon_step, g_src_nlon = -180.0, 15.0, 24
     g_lats, g_lons = [], []
     for r in range(g_src_nlat):
         for c in range(g_src_nlon):
             g_lats.append(g_src_lat_min + r * g_src_lat_step)
             g_lons.append(g_src_lon_min + c * g_src_lon_step)
 
-    r_src_lat_min, r_src_lat_step, r_src_nlat = -10.0, 2.0, 22
-    r_src_lon_min, r_src_lon_step, r_src_nlon = 45.0, 2.5, 25
+    r_src_lat_min, r_src_lat_step, r_src_nlat = -10.0, 3.0, 15
+    r_src_lon_min, r_src_lon_step, r_src_nlon = 45.0, 3.0, 21
     r_lats, r_lons = [], []
     for r in range(r_src_nlat):
         for c in range(r_src_nlon):
             r_lats.append(r_src_lat_min + r * r_src_lat_step)
             r_lons.append(r_src_lon_min + c * r_src_lon_step)
 
-    # Try each of the 3 weather servers until one succeeds cleanly
     active_model = None
     g_raw = None
     r_raw = None
 
-    for server_name, base_url in WEATHER_SERVERS:
+    # Attempt 1 & 2: Open-Meteo servers (NOAA GFS -> DWD ICON) with automatic 65s HTTP-429 backoff
+    for server_name, base_url in OPEN_METEO_SERVERS:
         try:
             print(f"Trying weather server: {server_name} ({base_url})...")
-            g_candidate = fetch_batch_from_server(server_name, base_url, g_lats, g_lons)
-            time.sleep(2)
-            r_candidate = fetch_batch_from_server(server_name, base_url, r_lats, r_lons)
+            g_candidate = fetch_open_meteo_chunked(server_name, base_url, g_lats, g_lons)
+            time.sleep(3)
+            r_candidate = fetch_open_meteo_chunked(server_name, base_url, r_lats, r_lons)
             active_model = server_name
             g_raw = g_candidate
             r_raw = r_candidate
@@ -314,8 +410,34 @@ def main():
         except Exception as exc:
             print(f"Server {server_name} unavailable: {exc}", file=sys.stderr)
 
+    # Attempt 3: Completely independent Norwegian Meteorological Institute (MET Norway) fallback
+    if active_model is None:
+        try:
+            print("Falling back to independent 3rd-party server: MET Norway (api.met.no)...")
+            now_utc = datetime.now(timezone.utc)
+            base_hour = (now_utc.hour // STEP_HOURS) * STEP_HOURS
+            start_dt = now_utc.replace(hour=base_hour, minute=0, second=0, microsecond=0)
+            target_dts = [start_dt + timedelta(hours=STEP_HOURS * k) for k in range(TARGET_STEPS)]
+
+            g_src_lat_min, g_src_lat_step, g_src_nlat = -85.0, 34.0, 6
+            g_src_lon_min, g_src_lon_step, g_src_nlon = -180.0, 30.0, 12
+            g_lats = [g_src_lat_min + r * g_src_lat_step for r in range(g_src_nlat) for _ in range(g_src_nlon)]
+            g_lons = [g_src_lon_min + c * g_src_lon_step for _ in range(g_src_nlat) for c in range(g_src_nlon)]
+
+            r_src_lat_min, r_src_lat_step, r_src_nlat = -10.0, 6.0, 8
+            r_src_lon_min, r_src_lon_step, r_src_nlon = 45.0, 6.0, 11
+            r_lats = [r_src_lat_min + r * r_src_lat_step for r in range(r_src_nlat) for _ in range(r_src_nlon)]
+            r_lons = [r_src_lon_min + c * r_src_lon_step for _ in range(r_src_nlat) for c in range(r_src_nlon)]
+
+            g_raw = fetch_met_norway_grid(g_lats, g_lons, target_dts)
+            r_raw = fetch_met_norway_grid(r_lats, r_lons, target_dts)
+            active_model = "MET Norway"
+            print("Successfully fetched raw grids from MET Norway (api.met.no)")
+        except Exception as met_exc:
+            print(f"MET Norway fallback also failed: {met_exc}", file=sys.stderr)
+
     if active_model is None or g_raw is None or r_raw is None:
-        print("CRITICAL: All 3 weather servers failed. Preserving last known good JSON.", file=sys.stderr)
+        print("CRITICAL: All weather providers failed. Preserving last known good JSON.", file=sys.stderr)
         sys.exit(1)
 
     times_utc = g_raw[0]["hourly"]["time"]
@@ -378,7 +500,7 @@ def main():
         },
     }
 
-    # 4. STAGING & ATOMIC SWITCH: Write to .tmp, verify from disk, then atomically replace live file
+    # 4. STAGING & ATOMIC SWITCH
     tmp_path = os.path.join("public", "global_wind_uv.json.tmp")
     final_path = os.path.join("public", "global_wind_uv.json")
 

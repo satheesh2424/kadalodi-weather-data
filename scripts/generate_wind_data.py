@@ -1,532 +1,605 @@
 import concurrent.futures
+import gzip
 import json
-import math
 import os
-import sys
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-# 1. TRUE MULTI-PROVIDER REDUNDANT SOURCE CHAIN
-# Primary & Secondary: Open-Meteo (NOAA GFS & DWD ICON)
-# Tertiary Independent Backup: Norwegian Meteorological Institute (api.met.no - completely separate infrastructure)
-OPEN_METEO_SERVERS = [
-    ("NOAA GFS", "https://api.open-meteo.com/v1/gfs"),
-    ("DWD ICON", "https://api.open-meteo.com/v1/dwd-icon"),
-]
+import eccodes
+import numpy as np
 
-MET_NO_URL = "https://api.met.no/weatherapi/locationforecast/2.0/compact"
-MET_NO_USER_AGENT = "KadalodiMarineNav/1.0 (https://github.com/satheesh2424/kadalodi-weather-data)"
+FORECAST_HOURS = list(range(3, 145, 3))
+UA = "KadalodiMarineNav-Pipeline/3.0"
 
-# Target grids matching Kadalodi RegionalWindService constants
-GLOBAL_LAT_MIN, GLOBAL_LAT_STEP, GLOBAL_NUM_LAT = -85.0, 2.5, 69   # 9,936 pts
-GLOBAL_LON_MIN, GLOBAL_LON_STEP, GLOBAL_NUM_LON = -180.0, 2.5, 144
+# Regional Grid: India & Northern Indian Ocean at 0.25 deg (~27 km)
+REG_LAT_MIN, REG_LAT_MAX, REG_LAT_STEP = 6.0, 24.0, 0.25
+REG_LON_MIN, REG_LON_MAX, REG_LON_STEP = 68.0, 92.0, 0.25
 
-REG_LAT_MIN, REG_LAT_STEP, REG_NUM_LAT = -10.0, 0.5, 85            # 10,285 pts
-REG_LON_MIN, REG_LON_STEP, REG_NUM_LON = 45.0, 0.5, 121
+# Global Grid: Worldwide oceans & coasts at 2.0 deg (~220 km)
+GLB_LAT_MIN, GLB_LAT_MAX, GLB_LAT_STEP = -84.0, 84.0, 2.0
+GLB_LON_MIN, GLB_LON_MAX, GLB_LON_STEP = -180.0, 178.0, 2.0
 
-FORECAST_DAYS = 5
-STEP_HOURS = 3
-TARGET_STEPS = 40
-MIN_REQUIRED_STEPS = 32
-MIN_VALID_FILE_BYTES = 400 * 1024  # 400 KB minimum file size guard
+# Base weights when all 3 models are available
+BASE_WEIGHTS = {
+    "ecmwf": 0.50,  # ECMWF IFS 0.1 deg (~9 km)
+    "gdps": 0.30,   # Environment Canada CMC GDPS 0.15 deg (~15 km)
+    "gfs": 0.20,    # NOAA GFS 0.25 deg (~27 km)
+}
 
 
-def _post_open_meteo(base_url, payload_dict, timeout=45):
-    encoded = urllib.parse.urlencode(payload_dict).encode("utf-8")
-    req = urllib.request.Request(
-        base_url,
-        data=encoded,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        method="POST",
-    )
+def http_get(url, byte_range=None, timeout=45):
+    headers = {"User-Agent": UA}
+    if byte_range:
+        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status}")
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read()
 
 
-def fetch_open_meteo_chunked(server_name, base_url, lats, lons, chunk_size=150, retries=2):
-    all_items = []
-    total_chunks = (len(lats) + chunk_size - 1) // chunk_size
+def decode_grib_messages(raw_bytes):
+    results = []
+    offset = 0
+    total = len(raw_bytes)
+    while offset < total:
+        idx_magic = raw_bytes.find(b"GRIB", offset)
+        if idx_magic == -1:
+            break
+        gid = eccodes.codes_new_from_message(raw_bytes[idx_magic:])
+        if gid is None:
+            break
+        try:
+            short_name = eccodes.codes_get(gid, "shortName")
+            ni = eccodes.codes_get(gid, "Ni")
+            nj = eccodes.codes_get(gid, "Nj")
+            j_scans_pos = int(eccodes.codes_get(gid, "jScansPositively"))
+            lat_first = float(eccodes.codes_get(gid, "latitudeOfFirstGridPointInDegrees"))
+            lat_last = float(eccodes.codes_get(gid, "latitudeOfLastGridPointInDegrees"))
+            lon_first = float(eccodes.codes_get(gid, "longitudeOfFirstGridPointInDegrees"))
+            msg_len = eccodes.codes_get(gid, "totalLength")
+            vals = eccodes.codes_get_values(gid).reshape((nj, ni))
 
-    for chunk_idx in range(total_chunks):
-        start = chunk_idx * chunk_size
-        end = min(len(lats), start + chunk_size)
-        c_lats = lats[start:end]
-        c_lons = lons[start:end]
-
-        base_params = {
-            "latitude": ",".join(f"{x:.2f}" for x in c_lats),
-            "longitude": ",".join(f"{x:.2f}" for x in c_lons),
-            "hourly": "wind_speed_10m,wind_direction_10m",
-            "wind_speed_unit": "kmh",
-            "forecast_days": str(FORECAST_DAYS),
-            "timezone": "UTC",
-        }
-
-        chunk_data = None
-        for attempt in range(1, retries + 1):
-            try:
-                params_3h = dict(base_params, temporal_resolution="hourly_3")
-                try:
-                    data = _post_open_meteo(base_url, params_3h)
-                except urllib.error.HTTPError as http_err:
-                    if http_err.code == 400:
-                        raw_1h = _post_open_meteo(base_url, base_params)
-                        for item in raw_1h:
-                            h = item["hourly"]
-                            h["time"] = h["time"][::3]
-                            h["wind_speed_10m"] = h["wind_speed_10m"][::3]
-                            h["wind_direction_10m"] = h["wind_direction_10m"][::3]
-                        data = raw_1h
-                    else:
-                        raise
-
-                if isinstance(data, list) and len(data) == len(c_lats):
-                    chunk_data = data
-                    break
-                raise RuntimeError(f"Unexpected chunk length from {server_name}")
-            except urllib.error.HTTPError as http_err:
-                if http_err.code == 429:
-                    retry_after = http_err.headers.get("Retry-After")
-                    wait_sec = int(retry_after) + 3 if (retry_after and retry_after.isdigit()) else 65
-                    print(
-                        f"[{server_name}] Chunk {chunk_idx+1}/{total_chunks} hit HTTP 429. "
-                        f"Waiting {wait_sec}s for rate limit reset...",
-                        file=sys.stderr,
-                    )
-                    if attempt < retries:
-                        time.sleep(wait_sec)
-                else:
-                    print(f"[{server_name}] Chunk {chunk_idx+1} HTTP {http_err.code}", file=sys.stderr)
-                    if attempt < retries:
-                        time.sleep(10 * attempt)
-            except Exception as exc:
-                print(f"[{server_name}] Chunk {chunk_idx+1} attempt {attempt} failed: {exc}", file=sys.stderr)
-                if attempt < retries:
-                    time.sleep(10 * attempt)
-
-        if chunk_data is None:
-            raise RuntimeError(f"{server_name} failed on chunk {chunk_idx+1}/{total_chunks}")
-
-        all_items.extend(chunk_data)
-        if chunk_idx + 1 < total_chunks:
-            time.sleep(2.5)
-
-    return all_items
-
-
-def _parse_iso_utc(ts_str):
-    clean = ts_str.strip()
-    if clean.endswith("Z"):
-        clean = clean[:-1] + "+00:00"
-    elif "+" not in clean[10:] and "-" not in clean[10:]:
-        clean = clean + "+00:00"
-    return datetime.fromisoformat(clean).astimezone(timezone.utc)
-
-
-def fetch_met_norway_grid(lats, lons, target_dts):
-    def fetch_one(idx_lat_lon):
-        idx, lat, lon = idx_lat_lon
-        url = f"{MET_NO_URL}?lat={lat:.2f}&lon={lon:.2f}"
-        req = urllib.request.Request(url, headers={"User-Agent": MET_NO_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-        ts_list = payload["properties"]["timeseries"]
-        parsed_pts = []
-        for entry in ts_list:
-            dt = _parse_iso_utc(entry["time"])
-            det = entry["data"]["instant"]["details"]
-            spd_ms = det.get("wind_speed")
-            deg = det.get("wind_from_direction")
-            if spd_ms is not None and deg is not None:
-                parsed_pts.append((dt.timestamp(), float(spd_ms) * 3.6, float(deg)))
-
-        if not parsed_pts:
-            raise RuntimeError(f"Empty MET Norway timeseries at ({lat}, {lon})")
-
-        out_spds = []
-        out_dirs = []
-        for t_dt in target_dts:
-            t_sec = t_dt.timestamp()
-            # Find surrounding points for temporal interpolation
-            prev_p = parsed_pts[0]
-            next_p = parsed_pts[-1]
-            for p in parsed_pts:
-                if p[0] <= t_sec:
-                    prev_p = p
-                if p[0] >= t_sec:
-                    next_p = p
-                    break
-            if next_p[0] <= prev_p[0]:
-                out_spds.append(prev_p[1])
-                out_dirs.append(prev_p[2])
+            # Ensure North-to-South orientation (row 0 = northernmost latitude)
+            if j_scans_pos == 1 or lat_first < lat_last:
+                vals = vals[::-1, :]
+                lat_north = max(lat_first, lat_last)
             else:
-                w = (t_sec - prev_p[0]) / (next_p[0] - prev_p[0])
-                spd = prev_p[1] * (1.0 - w) + next_p[1] * w
-                # Circular angle interpolation
-                diff = ((next_p[2] - prev_p[2] + 540.0) % 360.0) - 180.0
-                deg = (prev_p[2] + diff * w) % 360.0
-                out_spds.append(spd)
-                out_dirs.append(deg)
+                lat_north = lat_first
 
-        return idx, {
-            "hourly": {
-                "time": [d.strftime("%Y-%m-%dT%H:%M") for d in target_dts],
-                "wind_speed_10m": out_spds,
-                "wind_direction_10m": out_dirs,
-            }
-        }
-
-    results = [None] * len(lats)
-    tasks = [(i, lats[i], lons[i]) for i in range(len(lats))]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        for idx, item in pool.map(fetch_one, tasks):
-            results[idx] = item
+            results.append((short_name, lat_north, lon_first, vals))
+            offset = idx_magic + msg_len
+        finally:
+            eccodes.codes_release(gid)
     return results
 
 
-def speed_dir_to_uv_nullable(speed_kmh, dir_deg):
-    if speed_kmh is None or dir_deg is None:
-        return None
-    try:
-        spd = float(speed_kmh)
-        deg = float(dir_deg)
-    except (TypeError, ValueError):
-        return None
-    if not (math.isfinite(spd) and math.isfinite(deg)):
-        return None
-    if spd < 0.0 or spd > 300.0:
-        return None
-    rad = math.radians(deg)
-    return (-spd * math.sin(rad), -spd * math.cos(rad))
+def sample_regular_latlon_grid(field_tuple, target_lats, target_lons):
+    lat_north, lon_first, field_2d = field_tuple
+    nj, ni = field_2d.shape
+    dlat = 180.0 / (nj - 1)
+    dlon = 360.0 / ni
+
+    lat_grid, lon_grid = np.meshgrid(target_lats, target_lons, indexing="ij")
+    fy = np.clip((lat_north - lat_grid) / dlat, 0.0, nj - 1.0001)
+    y0 = np.floor(fy).astype(np.int32)
+    y1 = np.minimum(y0 + 1, nj - 1)
+    wy = fy - y0
+
+    fx = np.mod(lon_grid - lon_first, 360.0) / dlon
+    x0 = np.floor(fx).astype(np.int32) % ni
+    x1 = (x0 + 1) % ni
+    wx = fx - np.floor(fx)
+
+    v00 = field_2d[y0, x0]
+    v01 = field_2d[y0, x1]
+    v10 = field_2d[y1, x0]
+    v11 = field_2d[y1, x1]
+
+    return (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy
 
 
-# 2. TEMPORAL & SPATIAL INTERPOLATION
-def build_interpolated_uv_series(raw_items, num_steps, n_lat, n_lon):
-    num_pts = len(raw_items)
-    grid = [[None] * num_pts for _ in range(num_steps)]
+# ---------------------------------------------------------------------------
+# MODEL 1: ECMWF IFS 0.1 deg (~9 km)
+# ---------------------------------------------------------------------------
+def find_latest_ecmwf_run():
+    now = datetime.now(timezone.utc)
+    for back_hours in range(6, 36, 6):
+        cand = now - timedelta(hours=back_hours)
+        cycle = 12 if cand.hour >= 12 else 0
+        run_dt = cand.replace(hour=cycle, minute=0, second=0, microsecond=0)
+        ymd = run_dt.strftime("%Y%m%d")
+        hh = f"{cycle:02d}"
+        stamp = run_dt.strftime("%Y%m%d%H0000")
+        test_idx = f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{hh}z/ifs/0p1/oper/{stamp}-144h-oper-fc-sfc.index"
+        try:
+            http_get(test_idx, timeout=15)
+            return run_dt
+        except Exception:
+            continue
+    return None
 
-    for i, item in enumerate(raw_items):
-        hourly = item.get("hourly") or {}
-        spds = hourly.get("wind_speed_10m") or []
-        dirs = hourly.get("wind_direction_10m") or []
-        limit = min(num_steps, len(spds), len(dirs))
-        for t in range(limit):
-            grid[t][i] = speed_dir_to_uv_nullable(spds[t], dirs[t])
 
-    interpolated_count = 0
-    for i in range(num_pts):
-        for t in range(num_steps):
-            if grid[t][i] is not None:
+def fetch_ecmwf_step(run_dt, fhour, prev_accum):
+    ymd = run_dt.strftime("%Y%m%d")
+    hh = f"{run_dt.hour:02d}"
+    stamp = run_dt.strftime("%Y%m%d%H0000")
+    base = f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{hh}z/ifs/0p1/oper/{stamp}-{fhour}h-oper-fc-sfc"
+    idx_lines = http_get(base + ".index", timeout=25).decode("utf-8").strip().splitlines()
+
+    wanted_params = {"10u", "10v", "10fg", "tp", "sf", "2t", "tcc", "ssrd"}
+    ranges = []
+    for line in idx_lines:
+        meta = json.loads(line)
+        if meta.get("param") in wanted_params:
+            s = int(meta["_offset"])
+            e = s + int(meta["_length"]) - 1
+            ranges.append((s, e))
+
+    if not ranges:
+        return {}
+
+    ranges.sort()
+    merged = [ranges[0]]
+    for s, e in ranges[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 65536:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+
+    out = {}
+    for s, e in merged:
+        chunk = http_get(base + ".grib2", byte_range=(s, e), timeout=45)
+        for short_name, lat_n, lon_f, arr in decode_grib_messages(chunk):
+            if short_name == "10u":
+                out["u10"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "10v":
+                out["v10"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "10fg":
+                out["gust"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "tp":
+                prev_tp = prev_accum.get("tp", np.zeros_like(arr))
+                out["rain"] = (lat_n, lon_f, np.maximum(0.0, (arr - prev_tp) * 1000.0 / 3.0))
+                prev_accum["tp"] = arr
+            elif short_name == "sf":
+                prev_sf = prev_accum.get("sf", np.zeros_like(arr))
+                snow_rate = np.maximum(0.0, (arr - prev_sf) * 1000.0 / 3.0)
+                out["snow"] = (lat_n, lon_f, (snow_rate > 0.05).astype(np.float32))
+                prev_accum["sf"] = arr
+            elif short_name == "2t":
+                out["temp"] = (lat_n, lon_f, arr - 273.15)
+            elif short_name == "tcc":
+                out["cloud"] = (lat_n, lon_f, np.clip(arr * 100.0, 0.0, 100.0))
+            elif short_name == "ssrd":
+                prev_ssrd = prev_accum.get("ssrd", np.zeros_like(arr))
+                out["sun"] = (lat_n, lon_f, np.clip((arr - prev_ssrd) / (3.0 * 3600.0), 0.0, 1200.0))
+                prev_accum["sun"] = arr
+    return out
+
+
+# ---------------------------------------------------------------------------
+# MODEL 2: Environment Canada CMC GDPS 0.15 deg (~15 km)
+# ---------------------------------------------------------------------------
+def find_latest_gdps_run():
+    now = datetime.now(timezone.utc)
+    for back_hours in range(5, 36, 6):
+        cand = now - timedelta(hours=back_hours)
+        cycle = 12 if cand.hour >= 12 else 0
+        run_dt = cand.replace(hour=cycle, minute=0, second=0, microsecond=0)
+        ymd_h = run_dt.strftime("%Y%m%d%H")
+        hh = f"{cycle:02d}"
+        test_url = f"https://dd.weather.gc.ca/model_gem_global/15km/grib2/lat_lon/{hh}/144/CMC_glb_UGRD_TGL_10_latlon.15x.15_{ymd_h}_P144.grib2"
+        try:
+            req = urllib.request.Request(test_url, headers={"User-Agent": UA}, method="HEAD")
+            with urllib.request.urlopen(req, timeout=15):
+                return run_dt
+        except Exception:
+            continue
+    return None
+
+
+def fetch_gdps_step(run_dt, fhour, prev_accum):
+    ymd_h = run_dt.strftime("%Y%m%d%H")
+    hh = f"{run_dt.hour:02d}"
+    fh = f"{fhour:03d}"
+    base_dir = f"https://dd.weather.gc.ca/model_gem_global/15km/grib2/lat_lon/{hh}/{fh}"
+
+    var_map = {
+        "u10": "UGRD_TGL_10",
+        "v10": "VGRD_TGL_10",
+        "gust": "GUST_TGL_10",
+        "rain": "APCP_SFC_0",
+        "temp": "TMP_TGL_2",
+        "cloud": "TCDC_SFC_0",
+        "sun": "DSWRF_SFC_0",
+    }
+
+    def fetch_one(item):
+        key, gname = item
+        url = f"{base_dir}/CMC_glb_{gname}_latlon.15x.15_{ymd_h}_P{fh}.grib2"
+        try:
+            raw = http_get(url, timeout=25)
+            msgs = decode_grib_messages(raw)
+            return key, msgs[0] if msgs else None
+        except Exception:
+            return key, None
+
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+        for key, msg in pool.map(fetch_one, var_map.items()):
+            if msg is None:
                 continue
-            prev_t = next((p for p in range(t - 1, -1, -1) if grid[p][i] is not None), None)
-            next_t = next((n for n in range(t + 1, num_steps) if grid[n][i] is not None), None)
-            if prev_t is not None and next_t is not None:
-                w = (t - prev_t) / float(next_t - prev_t)
-                u0, v0 = grid[prev_t][i]
-                u1, v1 = grid[next_t][i]
-                grid[t][i] = (u0 * (1.0 - w) + u1 * w, v0 * (1.0 - w) + v1 * w)
-                interpolated_count += 1
-            elif prev_t is not None:
-                grid[t][i] = grid[prev_t][i]
-                interpolated_count += 1
-            elif next_t is not None:
-                grid[t][i] = grid[next_t][i]
-                interpolated_count += 1
+            _, lat_n, lon_f, arr = msg
+            if key in ("u10", "v10", "gust"):
+                out[key] = (lat_n, lon_f, arr * 3.6)
+            elif key == "rain":
+                prev_apcp = prev_accum.get("apcp", np.zeros_like(arr))
+                out["rain"] = (lat_n, lon_f, np.maximum(0.0, (arr - prev_apcp) / 3.0))
+                prev_accum["apcp"] = arr
+            elif key == "temp":
+                out["temp"] = (lat_n, lon_f, arr - 273.15)
+            elif key == "cloud":
+                out["cloud"] = (lat_n, lon_f, np.clip(arr, 0.0, 100.0))
+            elif key == "sun":
+                prev_dsw = prev_accum.get("dswrf", np.zeros_like(arr))
+                out["sun"] = (lat_n, lon_f, np.clip((arr - prev_dsw) / (3.0 * 3600.0), 0.0, 1200.0))
+                prev_accum["dswrf"] = arr
 
-    for t in range(num_steps):
-        for r in range(n_lat):
-            for c in range(n_lon):
-                idx = r * n_lon + c
-                if grid[t][idx] is not None:
-                    continue
-                neighbors = []
-                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < n_lat and 0 <= nc < n_lon:
-                        val = grid[t][nr * n_lon + nc]
-                        if val is not None:
-                            neighbors.append(val)
-                if neighbors:
-                    avg_u = sum(x[0] for x in neighbors) / len(neighbors)
-                    avg_v = sum(x[1] for x in neighbors) / len(neighbors)
-                    grid[t][idx] = (avg_u, avg_v)
-                    interpolated_count += 1
-                else:
-                    raise RuntimeError(f"Unrecoverable missing wind block at step={t}, idx={idx}")
-
-    if interpolated_count > 0:
-        print(f"Repaired {interpolated_count} missing wind points via temporal/spatial interpolation.")
-    return grid
+    if "rain" in out and "temp" in out:
+        lat_n, lon_f, r_arr = out["rain"]
+        _, _, t_arr = out["temp"]
+        out["snow"] = (lat_n, lon_f, ((r_arr > 0.05) & (t_arr <= 0.5)).astype(np.float32))
+    return out
 
 
-def bilinear_resample(
-    src_uv,
-    src_lat_min, src_lat_step, src_nlat,
-    src_lon_min, src_lon_step, src_nlon,
-    dst_lat_min, dst_lat_step, dst_nlat,
-    dst_lon_min, dst_lon_step, dst_nlon,
-    wrap_lon=False,
-):
-    out_u = [0] * (dst_nlat * dst_nlon)
-    out_v = [0] * (dst_nlat * dst_nlon)
-
-    for r in range(dst_nlat):
-        lat = dst_lat_min + r * dst_lat_step
-        fy = (lat - src_lat_min) / src_lat_step
-        y0 = max(0, min(src_nlat - 2, int(math.floor(fy))))
-        y1 = y0 + 1
-        wy = max(0.0, min(1.0, fy - y0))
-
-        for c in range(dst_nlon):
-            lon = dst_lon_min + c * dst_lon_step
-            fx = (lon - src_lon_min) / src_lon_step
-            if wrap_lon:
-                x0 = int(math.floor(fx)) % src_nlon
-                x1 = (x0 + 1) % src_nlon
-                wx = fx - math.floor(fx)
-            else:
-                x0 = max(0, min(src_nlon - 2, int(math.floor(fx))))
-                x1 = x0 + 1
-                wx = max(0.0, min(1.0, fx - x0))
-
-            u00, v00 = src_uv[y0 * src_nlon + x0]
-            u01, v01 = src_uv[y0 * src_nlon + x1]
-            u10, v10 = src_uv[y1 * src_nlon + x0]
-            u11, v11 = src_uv[y1 * src_nlon + x1]
-
-            u_val = (u00 * (1.0 - wx) + u01 * wx) * (1.0 - wy) + (u10 * (1.0 - wx) + u11 * wx) * wy
-            v_val = (v00 * (1.0 - wx) + v01 * wx) * (1.0 - wy) + (v10 * (1.0 - wx) + v11 * wx) * wy
-
-            idx = r * dst_nlon + c
-            out_u[idx] = int(round(u_val * 10.0))
-            out_v[idx] = int(round(v_val * 10.0))
-
-    return out_u, out_v
+# ---------------------------------------------------------------------------
+# MODEL 3: NOAA GFS 0.25 deg (~27 km)
+# ---------------------------------------------------------------------------
+def find_latest_gfs_run():
+    now = datetime.now(timezone.utc)
+    for back_hours in range(3, 25, 3):
+        cand = now - timedelta(hours=back_hours)
+        cycle = (cand.hour // 6) * 6
+        run_dt = cand.replace(hour=cycle, minute=0, second=0, microsecond=0)
+        ymd = run_dt.strftime("%Y%m%d")
+        hh = f"{cycle:02d}"
+        test_idx = f"https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{ymd}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f144.idx"
+        try:
+            http_get(test_idx, timeout=15)
+            return run_dt
+        except Exception:
+            continue
+    return None
 
 
-# 3. MULTI-STAGE VALIDATION + DATA QUALITY GUARD
-def run_data_quality_guard(doc, staged_file_path):
-    file_size = os.path.getsize(staged_file_path)
-    if file_size < MIN_VALID_FILE_BYTES:
-        raise RuntimeError(f"GUARD FAILED: Staged file too small ({file_size} bytes < {MIN_VALID_FILE_BYTES})")
+def fetch_gfs_step(run_dt, fhour):
+    ymd = run_dt.strftime("%Y%m%d")
+    hh = f"{run_dt.hour:02d}"
+    base = f"https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{ymd}/{hh}/atmos/gfs.t{hh}z.pgrb2.0p25.f{fhour:03d}"
+    idx_lines = http_get(base + ".idx", timeout=25).decode("utf-8").strip().splitlines()
 
-    times = doc.get("timesUtc") or []
-    if len(times) < MIN_REQUIRED_STEPS:
-        raise RuntimeError(f"GUARD FAILED: Insufficient forecast steps ({len(times)} < {MIN_REQUIRED_STEPS})")
+    entries = []
+    for line in idx_lines:
+        parts = line.split(":")
+        if len(parts) >= 6:
+            entries.append((int(parts[1]), f"{parts[3]}:{parts[4]}"))
 
-    g_steps = doc["global"]["steps"]
-    r_steps = doc["regional"]["steps"]
-    expected_g_len = GLOBAL_NUM_LAT * GLOBAL_NUM_LON
-    expected_r_len = REG_NUM_LAT * REG_NUM_LON
+    wanted = {
+        "UGRD:10 m above ground",
+        "VGRD:10 m above ground",
+        "GUST:surface",
+        "PRATE:surface",
+        "CSNOW:surface",
+        "TMP:2 m above ground",
+        "TCDC:entire atmosphere",
+        "DSWRF:surface",
+    }
 
-    if len(g_steps) != len(times) or len(r_steps) != len(times):
-        raise RuntimeError("GUARD FAILED: Step count mismatch between timesUtc and grid arrays")
+    ranges = []
+    for i, (start_b, key) in enumerate(entries):
+        if key in wanted:
+            end_b = entries[i + 1][0] - 1 if i + 1 < len(entries) else start_b + 2_000_000
+            ranges.append((start_b, end_b))
 
-    check_indices = [0, len(times) // 2, len(times) - 1]
-    for t in check_indices:
-        gu = g_steps[t]["u10"]
-        gv = g_steps[t]["v10"]
-        ru = r_steps[t]["u10"]
-        rv = r_steps[t]["v10"]
+    if not ranges:
+        return {}
 
-        if len(gu) != expected_g_len or len(gv) != expected_g_len:
-            raise RuntimeError(f"GUARD FAILED: Global grid corrupted at step {t}")
-        if len(ru) != expected_r_len or len(rv) != expected_r_len:
-            raise RuntimeError(f"GUARD FAILED: Regional grid corrupted at step {t}")
+    ranges.sort()
+    merged = [ranges[0]]
+    for s, e in ranges[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 65536:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
 
-        zero_count = 0
-        speed_sum = 0.0
-        for idx in range(expected_g_len):
-            spd = math.hypot(gu[idx] / 10.0, gv[idx] / 10.0)
-            if not math.isfinite(spd) or spd > 250.0:
-                raise RuntimeError(f"GUARD FAILED: Impossible global wind speed {spd:.1f} km/h at step {t}")
-            if gu[idx] == 0 and gv[idx] == 0:
-                zero_count += 1
-            speed_sum += spd
+    out = {}
+    for s, e in merged:
+        chunk = http_get(base, byte_range=(s, e), timeout=40)
+        for short_name, lat_n, lon_f, arr in decode_grib_messages(chunk):
+            if short_name == "10u":
+                out["u10"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "10v":
+                out["v10"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "gust":
+                out["gust"] = (lat_n, lon_f, arr * 3.6)
+            elif short_name == "prate":
+                out["rain"] = (lat_n, lon_f, np.maximum(0.0, arr * 3600.0))
+            elif short_name == "csnow":
+                out["snow"] = (lat_n, lon_f, (arr > 0.5).astype(np.float32))
+            elif short_name == "2t":
+                out["temp"] = (lat_n, lon_f, arr - 273.15)
+            elif short_name == "tcc":
+                out["cloud"] = (lat_n, lon_f, np.clip(arr, 0.0, 100.0))
+            elif short_name == "dswrf":
+                out["sun"] = (lat_n, lon_f, np.clip(arr, 0.0, 1200.0))
+    return out
 
-        zero_ratio = zero_count / float(expected_g_len)
-        mean_global_spd = speed_sum / float(expected_g_len)
 
-        if zero_ratio > 0.25:
-            raise RuntimeError(f"GUARD FAILED: Dead-ocean anomaly ({zero_ratio*100:.1f}% zero wind points)")
-        if not (5.0 <= mean_global_spd <= 85.0):
-            raise RuntimeError(f"GUARD FAILED: Abnormal global mean wind speed ({mean_global_spd:.1f} km/h)")
+# ---------------------------------------------------------------------------
+# DYNAMIC WEIGHT RE-BALANCING + CONFIDENCE SCORING
+# ---------------------------------------------------------------------------
+def build_single_model_step(fields, lats, lons):
+    def get_arr(key, default_val=0.0):
+        if key in fields:
+            return sample_regular_latlon_grid(fields[key], lats, lons)
+        return np.full((len(lats), len(lons)), default_val, dtype=np.float32)
 
-        reg_spd_sum = 0.0
-        for idx in range(expected_r_len):
-            spd = math.hypot(ru[idx] / 10.0, rv[idx] / 10.0)
-            if not math.isfinite(spd) or spd > 250.0:
-                raise RuntimeError(f"GUARD FAILED: Impossible regional wind speed {spd:.1f} km/h at step {t}")
-            reg_spd_sum += spd
-        mean_reg_spd = reg_spd_sum / float(expected_r_len)
-        if not (3.0 <= mean_reg_spd <= 85.0):
-            raise RuntimeError(f"GUARD FAILED: Abnormal regional mean wind speed ({mean_reg_spd:.1f} km/h)")
+    return {
+        "u10": np.rint(get_arr("u10") * 10.0).astype(int).flatten().tolist(),
+        "v10": np.rint(get_arr("v10") * 10.0).astype(int).flatten().tolist(),
+        "gust": np.rint(get_arr("gust") * 10.0).astype(int).flatten().tolist(),
+        "rain": np.rint(get_arr("rain") * 10.0).astype(int).flatten().tolist(),
+        "snow": np.rint(get_arr("snow")).astype(int).flatten().tolist(),
+        "temp": np.rint(get_arr("temp", 27.0) * 10.0).astype(int).flatten().tolist(),
+        "cloud": np.rint(get_arr("cloud", 20.0)).astype(int).flatten().tolist(),
+        "sun": np.rint(get_arr("sun", 0.0)).astype(int).flatten().tolist(),
+    }
 
-    print(
-        f"Data Quality Guard PASSED: {file_size/1024:.1f} KB | "
-        f"{len(times)} steps | Model={doc.get('model')}"
+
+def build_blended_step(model_fields_dict, lats, lons):
+    shape = (len(lats), len(lons))
+    sampled = {}
+    for m_name, fields in model_fields_dict.items():
+        if not fields:
+            continue
+        sampled[m_name] = {
+            k: sample_regular_latlon_grid(v, lats, lons) for k, v in fields.items()
+        }
+
+    def blend_key(key, default_val=0.0):
+        avail = [(m, BASE_WEIGHTS[m], sampled[m][key]) for m in sampled if key in sampled[m]]
+        if not avail:
+            return np.full(shape, default_val, dtype=np.float32)
+        total_w = sum(w for _, w, _ in avail)
+        acc = np.zeros(shape, dtype=np.float32)
+        for _, w, arr in avail:
+            acc += (w / total_w) * arr
+        return acc
+
+    u10_arr = blend_key("u10", 0.0)
+    v10_arr = blend_key("v10", 0.0)
+    gust_arr = np.maximum(blend_key("gust", 0.0), np.hypot(u10_arr, v10_arr))
+    rain_arr = blend_key("rain", 0.0)
+    snow_arr = blend_key("snow", 0.0)
+    temp_arr = blend_key("temp", 27.0)
+    cloud_arr = blend_key("cloud", 20.0)
+    sun_arr = blend_key("sun", 0.0)
+
+    # Confidence Score (0-100): drops when models disagree or heavy overcast disrupts sea breeze
+    spd_stack = [
+        np.hypot(sampled[m]["u10"], sampled[m]["v10"])
+        for m in sampled
+        if "u10" in sampled[m] and "v10" in sampled[m]
+    ]
+    if len(spd_stack) >= 2:
+        spread = np.max(spd_stack, axis=0) - np.min(spd_stack, axis=0)
+    else:
+        spread = np.full(shape, 4.0, dtype=np.float32)
+
+    overcast_penalty = np.where(cloud_arr >= 80.0, (cloud_arr - 75.0) * 0.6, 0.0)
+    conf_arr = np.clip(100.0 - (spread * 3.5) - overcast_penalty, 25.0, 100.0)
+
+    return {
+        "u10": np.rint(u10_arr * 10.0).astype(int).flatten().tolist(),
+        "v10": np.rint(v10_arr * 10.0).astype(int).flatten().tolist(),
+        "gust": np.rint(gust_arr * 10.0).astype(int).flatten().tolist(),
+        "rain": np.rint(rain_arr * 10.0).astype(int).flatten().tolist(),
+        "snow": np.rint(snow_arr).astype(int).flatten().tolist(),
+        "temp": np.rint(temp_arr * 10.0).astype(int).flatten().tolist(),
+        "cloud": np.rint(cloud_arr).astype(int).flatten().tolist(),
+        "sun": np.rint(sun_arr).astype(int).flatten().tolist(),
+        "conf": np.rint(conf_arr).astype(int).flatten().tolist(),
+    }
+
+
+def validate_and_compress(payload):
+    raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(raw_bytes) < 400_000:
+        raise RuntimeError(f"Validation failed: payload too small ({len(raw_bytes)} bytes)")
+    if len(payload["timesUtc"]) != len(FORECAST_HOURS):
+        raise RuntimeError("Validation failed: incomplete timestamps")
+    for region_key in ("regional", "global"):
+        steps = payload[region_key]["steps"]
+        if len(steps) != len(FORECAST_HOURS):
+            raise RuntimeError(f"Validation failed: missing steps in {region_key}")
+        sample_u = np.array(steps[0]["u10"], dtype=np.float32) / 10.0
+        sample_v = np.array(steps[0]["v10"], dtype=np.float32) / 10.0
+        spd = np.hypot(sample_u, sample_v)
+        if np.isnan(spd).any() or np.max(spd) > 250.0 or np.max(spd) < 5.0:
+            raise RuntimeError(f"Validation failed: abnormal wind range in {region_key}")
+
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+    if len(gz_bytes) > 24 * 1024 * 1024:
+        raise RuntimeError(f"Validation failed: gzipped payload exceeds 25 MiB KV limit ({len(gz_bytes)} bytes)")
+    return gz_bytes
+
+
+def upload_kv_key(key_name, gz_bytes):
+    account_id = os.environ["CF_ACCOUNT_ID"].strip()
+    namespace_id = os.environ["CF_KV_NAMESPACE_ID"].strip()
+    api_token = os.environ["CF_API_TOKEN"].strip()
+
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+        f"/storage/kv/namespaces/{namespace_id}/values/{key_name}"
     )
-
-
-def main():
-    # Optimized source grids (579 points total) to stay well within Open-Meteo rate limits
-    g_src_lat_min, g_src_lat_step, g_src_nlat = -85.0, 17.0, 11
-    g_src_lon_min, g_src_lon_step, g_src_nlon = -180.0, 15.0, 24
-    g_lats, g_lons = [], []
-    for r in range(g_src_nlat):
-        for c in range(g_src_nlon):
-            g_lats.append(g_src_lat_min + r * g_src_lat_step)
-            g_lons.append(g_src_lon_min + c * g_src_lon_step)
-
-    r_src_lat_min, r_src_lat_step, r_src_nlat = -10.0, 3.0, 15
-    r_src_lon_min, r_src_lon_step, r_src_nlon = 45.0, 3.0, 21
-    r_lats, r_lons = [], []
-    for r in range(r_src_nlat):
-        for c in range(r_src_nlon):
-            r_lats.append(r_src_lat_min + r * r_src_lat_step)
-            r_lons.append(r_src_lon_min + c * r_src_lon_step)
-
-    active_model = None
-    g_raw = None
-    r_raw = None
-
-    # Attempt 1 & 2: Open-Meteo servers (NOAA GFS -> DWD ICON) with automatic 65s HTTP-429 backoff
-    for server_name, base_url in OPEN_METEO_SERVERS:
-        try:
-            print(f"Trying weather server: {server_name} ({base_url})...")
-            g_candidate = fetch_open_meteo_chunked(server_name, base_url, g_lats, g_lons)
-            time.sleep(3)
-            r_candidate = fetch_open_meteo_chunked(server_name, base_url, r_lats, r_lons)
-            active_model = server_name
-            g_raw = g_candidate
-            r_raw = r_candidate
-            print(f"Successfully fetched raw grids from {server_name}")
-            break
-        except Exception as exc:
-            print(f"Server {server_name} unavailable: {exc}", file=sys.stderr)
-
-    # Attempt 3: Completely independent Norwegian Meteorological Institute (MET Norway) fallback
-    if active_model is None:
-        try:
-            print("Falling back to independent 3rd-party server: MET Norway (api.met.no)...")
-            now_utc = datetime.now(timezone.utc)
-            base_hour = (now_utc.hour // STEP_HOURS) * STEP_HOURS
-            start_dt = now_utc.replace(hour=base_hour, minute=0, second=0, microsecond=0)
-            target_dts = [start_dt + timedelta(hours=STEP_HOURS * k) for k in range(TARGET_STEPS)]
-
-            g_src_lat_min, g_src_lat_step, g_src_nlat = -85.0, 34.0, 6
-            g_src_lon_min, g_src_lon_step, g_src_nlon = -180.0, 30.0, 12
-            g_lats = [g_src_lat_min + r * g_src_lat_step for r in range(g_src_nlat) for _ in range(g_src_nlon)]
-            g_lons = [g_src_lon_min + c * g_src_lon_step for _ in range(g_src_nlat) for c in range(g_src_nlon)]
-
-            r_src_lat_min, r_src_lat_step, r_src_nlat = -10.0, 6.0, 8
-            r_src_lon_min, r_src_lon_step, r_src_nlon = 45.0, 6.0, 11
-            r_lats = [r_src_lat_min + r * r_src_lat_step for r in range(r_src_nlat) for _ in range(r_src_nlon)]
-            r_lons = [r_src_lon_min + c * r_src_lon_step for _ in range(r_src_nlat) for c in range(r_src_nlon)]
-
-            g_raw = fetch_met_norway_grid(g_lats, g_lons, target_dts)
-            r_raw = fetch_met_norway_grid(r_lats, r_lons, target_dts)
-            active_model = "MET Norway"
-            print("Successfully fetched raw grids from MET Norway (api.met.no)")
-        except Exception as met_exc:
-            print(f"MET Norway fallback also failed: {met_exc}", file=sys.stderr)
-
-    if active_model is None or g_raw is None or r_raw is None:
-        print("CRITICAL: All weather providers failed. Preserving last known good JSON.", file=sys.stderr)
-        sys.exit(1)
-
-    times_utc = g_raw[0]["hourly"]["time"]
-    num_steps = len(times_utc)
-
-    g_uv_series = build_interpolated_uv_series(g_raw, num_steps, g_src_nlat, g_src_nlon)
-    r_uv_series = build_interpolated_uv_series(r_raw, num_steps, r_src_nlat, r_src_nlon)
-
-    global_steps = []
-    regional_steps = []
-
-    for t in range(num_steps):
-        gu, gv = bilinear_resample(
-            g_uv_series[t],
-            g_src_lat_min, g_src_lat_step, g_src_nlat,
-            g_src_lon_min, g_src_lon_step, g_src_nlon,
-            GLOBAL_LAT_MIN, GLOBAL_LAT_STEP, GLOBAL_NUM_LAT,
-            GLOBAL_LON_MIN, GLOBAL_LON_STEP, GLOBAL_NUM_LON,
-            wrap_lon=True,
-        )
-        global_steps.append({"u10": gu, "v10": gv})
-
-        ru, rv = bilinear_resample(
-            r_uv_series[t],
-            r_src_lat_min, r_src_lat_step, r_src_nlat,
-            r_src_lon_min, r_src_lon_step, r_src_nlon,
-            REG_LAT_MIN, REG_LAT_STEP, REG_NUM_LAT,
-            REG_LON_MIN, REG_LON_STEP, REG_NUM_LON,
-            wrap_lon=False,
-        )
-        regional_steps.append({"u10": ru, "v10": rv})
-
-    os.makedirs("public", exist_ok=True)
-    out_doc = {
-        "schema": "kadalodi-wind-uv-v2",
-        "model": active_model,
-        "generatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "unit": "kmh_x10",
-        "stepHours": STEP_HOURS,
-        "timesUtc": times_utc,
-        "global": {
-            "latMin": GLOBAL_LAT_MIN,
-            "latStep": GLOBAL_LAT_STEP,
-            "numLat": GLOBAL_NUM_LAT,
-            "lonMin": GLOBAL_LON_MIN,
-            "lonStep": GLOBAL_LON_STEP,
-            "numLng": GLOBAL_NUM_LON,
-            "wrapsLongitude": True,
-            "steps": global_steps,
+    req = urllib.request.Request(
+        url,
+        data=gz_bytes,
+        headers={
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/octet-stream",
+            "User-Agent": UA,
         },
+        method="PUT",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+        if not result.get("success"):
+            raise RuntimeError(f"Workers KV upload failed for {key_name}: {result}")
+    print(f"Uploaded '{key_name}' ({len(gz_bytes) / (1024 * 1024):.2f} MB gzipped) to Cloudflare KV.")
+
+
+def build_payload_envelope(model_label, times_utc, reg_lats, reg_lons, reg_steps, glb_lats, glb_lons, glb_steps):
+    return {
+        "schemaVersion": 2,
+        "model": model_label,
+        "generatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timesUtc": times_utc,
         "regional": {
             "latMin": REG_LAT_MIN,
             "latStep": REG_LAT_STEP,
-            "numLat": REG_NUM_LAT,
+            "numLat": len(reg_lats),
             "lonMin": REG_LON_MIN,
             "lonStep": REG_LON_STEP,
-            "numLng": REG_NUM_LON,
+            "numLng": len(reg_lons),
             "wrapsLongitude": False,
-            "steps": regional_steps,
+            "steps": reg_steps,
+        },
+        "global": {
+            "latMin": GLB_LAT_MIN,
+            "latStep": GLB_LAT_STEP,
+            "numLat": len(glb_lats),
+            "lonMin": GLB_LON_MIN,
+            "lonStep": GLB_LON_STEP,
+            "numLng": len(glb_lons),
+            "wrapsLongitude": True,
+            "steps": glb_steps,
         },
     }
 
-    # 4. STAGING & ATOMIC SWITCH
-    tmp_path = os.path.join("public", "global_wind_uv.json.tmp")
-    final_path = os.path.join("public", "global_wind_uv.json")
 
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(out_doc, f, separators=(",", ":"), allow_nan=False)
+def main():
+    t0 = time.time()
+    ecmwf_run = find_latest_ecmwf_run()
+    gdps_run = find_latest_gdps_run()
+    gfs_run = find_latest_gfs_run()
 
-        with open(tmp_path, "r", encoding="utf-8") as f:
-            reloaded_doc = json.load(f)
+    if not ecmwf_run and not gdps_run and not gfs_run:
+        raise RuntimeError("All 3 weather servers unavailable; aborting update safely.")
 
-        run_data_quality_guard(reloaded_doc, tmp_path)
-        os.replace(tmp_path, final_path)
-        print(f"Atomic switch completed: {final_path} is now live.")
-    except Exception as guard_exc:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        print(f"ABORTED DEPLOYMENT: {guard_exc}", file=sys.stderr)
-        sys.exit(1)
+    active_models = []
+    if ecmwf_run:
+        active_models.append(f"ECMWF-9km ({ecmwf_run.strftime('%Hz')})")
+    if gdps_run:
+        active_models.append(f"GDPS-15km ({gdps_run.strftime('%Hz')})")
+    if gfs_run:
+        active_models.append(f"GFS-27km ({gfs_run.strftime('%Hz')})")
 
-    headers_path = os.path.join("public", "_headers")
-    with open(headers_path, "w", encoding="utf-8") as f:
-        f.write(
-            "/global_wind_uv.json\n"
-            "  Access-Control-Allow-Origin: *\n"
-            "  Cache-Control: public, max-age=1800\n"
+    base_run = ecmwf_run or gdps_run or gfs_run
+    print(f"Active 3-Model Blend: {' + '.join(active_models)} | Base Cycle: {base_run.isoformat()}")
+
+    reg_lats = np.arange(REG_LAT_MIN, REG_LAT_MAX + 1e-6, REG_LAT_STEP)
+    reg_lons = np.arange(REG_LON_MIN, REG_LON_MAX + 1e-6, REG_LON_STEP)
+    glb_lats = np.arange(GLB_LAT_MIN, GLB_LAT_MAX + 1e-6, GLB_LAT_STEP)
+    glb_lons = np.arange(GLB_LON_MIN, GLB_LON_MAX + 1e-6, GLB_LON_STEP)
+
+    times_utc = []
+    blend_reg, blend_glb = [], []
+    ecmwf_reg, ecmwf_glb = [], []
+    gdps_reg, gdps_glb = [], []
+    gfs_reg, gfs_glb = [], []
+
+    ecmwf_accum, gdps_accum = {}, {}
+
+    for fhour in FORECAST_HOURS:
+        valid_dt = base_run + timedelta(hours=fhour)
+        times_utc.append(valid_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+        e_data, d_data, g_data = {}, {}, {}
+
+        if ecmwf_run:
+            e_off = int((valid_dt - ecmwf_run).total_seconds() // 3600)
+            if 3 <= e_off <= 144 and e_off % 3 == 0:
+                try:
+                    e_data = fetch_ecmwf_step(ecmwf_run, e_off, ecmwf_accum)
+                except Exception as exc:
+                    print(f"Warning: ECMWF +{e_off}h skipped ({exc})")
+
+        if gdps_run:
+            d_off = int((valid_dt - gdps_run).total_seconds() // 3600)
+            if 3 <= d_off <= 144 and d_off % 3 == 0:
+                try:
+                    d_data = fetch_gdps_step(gdps_run, d_off, gdps_accum)
+                except Exception as exc:
+                    print(f"Warning: GDPS +{d_off}h skipped ({exc})")
+
+        if gfs_run:
+            g_off = int((valid_dt - gfs_run).total_seconds() // 3600)
+            if 3 <= g_off <= 144 and g_off % 3 == 0:
+                try:
+                    g_data = fetch_gfs_step(gfs_run, g_off)
+                except Exception as exc:
+                    print(f"Warning: GFS +{g_off}h skipped ({exc})")
+
+        step_models = {"ecmwf": e_data, "gdps": d_data, "gfs": g_data}
+        blend_reg.append(build_blended_step(step_models, reg_lats, reg_lons))
+        blend_glb.append(build_blended_step(step_models, glb_lats, glb_lons))
+
+        if ecmwf_run:
+            ecmwf_reg.append(build_single_model_step(e_data, reg_lats, reg_lons))
+            ecmwf_glb.append(build_single_model_step(e_data, glb_lats, glb_lons))
+        if gdps_run:
+            gdps_reg.append(build_single_model_step(d_data, reg_lats, reg_lons))
+            gdps_glb.append(build_single_model_step(d_data, glb_lats, glb_lons))
+        if gfs_run:
+            gfs_reg.append(build_single_model_step(g_data, reg_lats, reg_lons))
+            gfs_glb.append(build_single_model_step(g_data, glb_lats, glb_lons))
+
+    outputs = {
+        "global_wind_uv.json": build_payload_envelope(
+            "Smart Blend: " + " + ".join(active_models),
+            times_utc, reg_lats, reg_lons, blend_reg, glb_lats, glb_lons, blend_glb,
         )
+    }
+    if ecmwf_run:
+        outputs["wind_ecmwf.json"] = build_payload_envelope(
+            f"ECMWF IFS 9km ({ecmwf_run.strftime('%Hz')})",
+            times_utc, reg_lats, reg_lons, ecmwf_reg, glb_lats, glb_lons, ecmwf_glb,
+        )
+    if gdps_run:
+        outputs["wind_gdps.json"] = build_payload_envelope(
+            f"CMC GDPS 15km ({gdps_run.strftime('%Hz')})",
+            times_utc, reg_lats, reg_lons, gdps_reg, glb_lats, glb_lons, gdps_glb,
+        )
+    if gfs_run:
+        outputs["wind_gfs.json"] = build_payload_envelope(
+            f"NOAA GFS 27km ({gfs_run.strftime('%Hz')})",
+            times_utc, reg_lats, reg_lons, gfs_reg, glb_lats, glb_lons, gfs_glb,
+        )
+
+    print(f"All models processed in {time.time() - t0:.1f}s. Validating & uploading...")
+
+    for kv_key, payload_obj in outputs.items():
+        gz_data = validate_and_compress(payload_obj)
+        if os.environ.get("CF_ACCOUNT_ID"):
+            upload_kv_key(kv_key, gz_data)
+        else:
+            out_path = f"/tmp/{kv_key}.gz"
+            with open(out_path, "wb") as f:
+                f.write(gz_data)
+            print(f"Saved locally: {out_path} ({len(gz_data) / (1024 * 1024):.2f} MB)")
 
 
 if __name__ == "__main__":

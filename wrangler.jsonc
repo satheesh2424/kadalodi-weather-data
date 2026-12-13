@@ -1,7 +1,11 @@
 {
   "name": "kadalodi-weather-data",
+  "main": "worker.js",
   "compatibility_date": "2026-12-11",
-  "assets": {
-    "directory": "./public"
-  }
+  "kv_namespaces": [
+    {
+      "binding": "WEATHER_KV",
+      "id": "17d6dd9a780147159f8b889f360c0596"
+    }
+  ]
 }

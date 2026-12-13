@@ -1,47 +1,33 @@
-name: Update Global & Regional Wind Data (Every 3 Hours)
+name: Update Kadalodi 3-Model Weather to KV
 
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '25 */3 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: write
-
-concurrency:
-  group: kadalodi-wind-data-update
-  cancel-in-progress: false
-
 jobs:
-  update-wind:
+  build-and-upload:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v4
+
+      - name: Install GRIB2 system decoder (libeccodes)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libeccodes-dev
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
 
-      - name: Generate global & regional wind grid JSON
-        run: python3 scripts/generate_wind_data.py
+      - name: Install Python dependencies
+        run: pip install --upgrade pip eccodes numpy
 
-      - name: Commit and push updated wind data
-        run: |
-          git config user.name "kadalodi-bot"
-          git config user.email "bot@kadalodi.local"
-          cp public/global_wind_uv.json /tmp/global_wind_uv.json
-          cp public/_headers /tmp/_headers
-          git fetch origin main
-          git reset --hard origin/main
-          mkdir -p public
-          cp /tmp/global_wind_uv.json public/global_wind_uv.json
-          cp /tmp/_headers public/_headers
-          git add public/global_wind_uv.json public/_headers
-          if git diff --staged --quiet; then
-            echo "No changes to commit"
-          else
-            git commit -m "chore: update 3-hourly global wind grid"
-            git push origin main
-          fi
+      - name: Fetch ECMWF 9km + GDPS 15km + GFS 27km & Upload to Cloudflare KV
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_KV_NAMESPACE_ID: ${{ secrets.CF_KV_NAMESPACE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+        run: python3 scripts/generate_wind_data.py

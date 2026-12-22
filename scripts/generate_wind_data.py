@@ -1,19 +1,28 @@
 import concurrent.futures
 import gzip
+import hashlib
 import json
 import os
 import random
 import re
+import struct
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-import eccodes
 import numpy as np
 
+try:
+    import eccodes
+except ImportError:  # Allow importing pure KWB3 encoder/benchmark helpers without eccodes
+    eccodes = None
+
 FORECAST_HOURS = list(range(3, 145, 3))
-UA = "KadalodiMarineNav-Pipeline/3.1"
+STEP_HOURS = 3
+D1_STEP_COUNT = 8   # First 24h (indices 0..7)
+D2_STEP_COUNT = 40  # Days 2-6 (indices 8..47)
+UA = "KadalodiMarineNav-Pipeline/4.0"
 
 # Regional Grid: India & Northern Indian Ocean at 0.25 deg (~27 km)
 REG_LAT_MIN, REG_LAT_MAX, REG_LAT_STEP = 6.0, 24.0, 0.25
@@ -22,6 +31,21 @@ REG_LON_MIN, REG_LON_MAX, REG_LON_STEP = 68.0, 92.0, 0.25
 # Global Grid: Worldwide oceans & coasts at 2.0 deg (~220 km)
 GLB_LAT_MIN, GLB_LAT_MAX, GLB_LAT_STEP = -84.0, 84.0, 2.0
 GLB_LON_MIN, GLB_LON_MAX, GLB_LON_STEP = -180.0, 178.0, 2.0
+
+# KWB3 binary format constants
+KWB3_MAGIC = b"KWB3"
+KWB3_VERSION = 3
+KWB3_FLAG_HAS_CONF = 1 << 0
+KWB3_FLAG_WRAPS_LON = 1 << 1
+KWB3_FLAG_DELTA_BYTE_SHUFFLE = 1 << 2
+KWB3_HEADER_STRUCT = struct.Struct("<4sBBHffHffHHHq")
+KWB3_LEN_STRUCT = struct.Struct("<H")
+# Fields: int16 LE (x10, -32768=NaN) for u10,v10,gust,rain,temp;
+#         uint8 (255=NaN) for snow,cloud;
+#         int16 LE (x1, -32768=NaN) for sun (0..1200 W/m2 exceeds uint8!);
+#         optional uint8 (255=NaN) for conf when hasConf == 1.
+KWB3_INT16_FIELDS = ("u10", "v10", "gust", "rain", "temp")
+KWB3_UINT8_FIELDS = ("snow", "cloud")
 
 # Base weights when all 3 models are available
 BASE_WEIGHTS = {
@@ -65,6 +89,8 @@ def http_get(url, byte_range=None, timeout=45, retries=4, pace=0.12):
 
 
 def decode_grib_messages(raw_bytes):
+    if eccodes is None:
+        raise RuntimeError("eccodes is required to decode GRIB2 messages")
     results = []
     offset = 0
     total = len(raw_bytes)
@@ -373,6 +399,29 @@ def fetch_gfs_step(run_dt, fhour):
 
 
 # ---------------------------------------------------------------------------
+# QUANTIZATION HELPERS (lossless int16 LE / uint8 with NaN sentinels)
+# ---------------------------------------------------------------------------
+def _quantize_int16(values, scale=1.0, min_val=-32767, max_val=32767):
+    arr = np.asarray(values, dtype=np.float64)
+    out = np.full(arr.shape, -32768, dtype="<i2")
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        scaled = np.rint(arr[finite] * scale)
+        out[finite] = np.clip(scaled, min_val, max_val).astype("<i2")
+    return out.ravel()
+
+
+def _quantize_uint8(values, max_val=254):
+    arr = np.asarray(values, dtype=np.float64)
+    out = np.full(arr.shape, 255, dtype=np.uint8)
+    finite = np.isfinite(arr)
+    if np.any(finite):
+        rounded = np.rint(arr[finite])
+        out[finite] = np.clip(rounded, 0, max_val).astype(np.uint8)
+    return out.ravel()
+
+
+# ---------------------------------------------------------------------------
 # DYNAMIC WEIGHT RE-BALANCING + CONFIDENCE SCORING
 # ---------------------------------------------------------------------------
 def build_single_model_step(fields, lats, lons, fallback_step=None):
@@ -385,14 +434,14 @@ def build_single_model_step(fields, lats, lons, fallback_step=None):
         return np.full((len(lats), len(lons)), default_val, dtype=np.float32)
 
     return {
-        "u10": np.rint(get_arr("u10") * 10.0).astype(int).flatten().tolist(),
-        "v10": np.rint(get_arr("v10") * 10.0).astype(int).flatten().tolist(),
-        "gust": np.rint(get_arr("gust") * 10.0).astype(int).flatten().tolist(),
-        "rain": np.rint(get_arr("rain") * 10.0).astype(int).flatten().tolist(),
-        "snow": np.rint(get_arr("snow")).astype(int).flatten().tolist(),
-        "temp": np.rint(get_arr("temp", 27.0) * 10.0).astype(int).flatten().tolist(),
-        "cloud": np.rint(get_arr("cloud", 20.0)).astype(int).flatten().tolist(),
-        "sun": np.rint(get_arr("sun", 0.0)).astype(int).flatten().tolist(),
+        "u10": _quantize_int16(get_arr("u10"), scale=10.0),
+        "v10": _quantize_int16(get_arr("v10"), scale=10.0),
+        "gust": _quantize_int16(get_arr("gust"), scale=10.0),
+        "rain": _quantize_int16(get_arr("rain"), scale=10.0),
+        "temp": _quantize_int16(get_arr("temp", 27.0), scale=10.0),
+        "snow": _quantize_uint8(get_arr("snow")),
+        "cloud": _quantize_uint8(get_arr("cloud", 20.0)),
+        "sun": _quantize_int16(get_arr("sun", 0.0), scale=1.0, min_val=0, max_val=32767),
     }
 
 
@@ -439,62 +488,340 @@ def build_blended_step(model_fields_dict, lats, lons):
     conf_arr = np.clip(100.0 - (spread * 3.5) - overcast_penalty, 25.0, 100.0)
 
     return {
-        "u10": np.rint(u10_arr * 10.0).astype(int).flatten().tolist(),
-        "v10": np.rint(v10_arr * 10.0).astype(int).flatten().tolist(),
-        "gust": np.rint(gust_arr * 10.0).astype(int).flatten().tolist(),
-        "rain": np.rint(rain_arr * 10.0).astype(int).flatten().tolist(),
-        "snow": np.rint(snow_arr).astype(int).flatten().tolist(),
-        "temp": np.rint(temp_arr * 10.0).astype(int).flatten().tolist(),
-        "cloud": np.rint(cloud_arr).astype(int).flatten().tolist(),
-        "sun": np.rint(sun_arr).astype(int).flatten().tolist(),
-        "conf": np.rint(conf_arr).astype(int).flatten().tolist(),
+        "u10": _quantize_int16(u10_arr, scale=10.0),
+        "v10": _quantize_int16(v10_arr, scale=10.0),
+        "gust": _quantize_int16(gust_arr, scale=10.0),
+        "rain": _quantize_int16(rain_arr, scale=10.0),
+        "temp": _quantize_int16(temp_arr, scale=10.0),
+        "snow": _quantize_uint8(snow_arr),
+        "cloud": _quantize_uint8(cloud_arr),
+        "sun": _quantize_int16(sun_arr, scale=1.0, min_val=0, max_val=32767),
+        "conf": _quantize_uint8(conf_arr),
     }
 
 
-def validate_and_compress(payload, label):
-    raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    if len(raw_bytes) < 400_000:
-        raise RuntimeError(f"[{label}] payload too small ({len(raw_bytes)} bytes)")
-    if len(payload["timesUtc"]) != len(FORECAST_HOURS):
-        raise RuntimeError(f"[{label}] incomplete timestamps")
-
-    for region_key in ("regional", "global"):
-        steps = payload[region_key]["steps"]
-        if len(steps) != len(FORECAST_HOURS):
-            raise RuntimeError(f"[{label}] missing steps in {region_key}")
-        valid_steps = 0
-        for st in steps:
-            sample_u = np.array(st["u10"], dtype=np.float32) / 10.0
-            sample_v = np.array(st["v10"], dtype=np.float32) / 10.0
-            spd = np.hypot(sample_u, sample_v)
-            if np.isnan(spd).any() or np.max(spd) > 250.0:
-                raise RuntimeError(f"[{label}] invalid wind spike/NaN in {region_key}")
-            if np.max(spd) >= 5.0:
-                valid_steps += 1
-        if valid_steps < len(FORECAST_HOURS) // 2:
-            raise RuntimeError(f"[{label}] too many empty steps ({valid_steps}/{len(FORECAST_HOURS)}) in {region_key}")
-
-    gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
-    if len(gz_bytes) > 24 * 1024 * 1024:
-        raise RuntimeError(f"[{label}] gzipped payload exceeds 25 MiB KV limit ({len(gz_bytes)} bytes)")
-    return gz_bytes
+# ---------------------------------------------------------------------------
+# COMPACT BINARY KWB3 ENCODER & DECODER (lossless round-trip)
+# ---------------------------------------------------------------------------
+def _delta_byte_shuffle_i16(arr_i16):
+    u16 = np.ascontiguousarray(arr_i16, dtype="<i2").view("<u2").ravel()
+    if u16.size == 0:
+        return b""
+    d = np.empty_like(u16)
+    d[0] = u16[0]
+    if u16.size > 1:
+        d[1:] = (u16[1:] - u16[:-1]) & np.uint16(0xFFFF)
+    lo = (d & np.uint16(0xFF)).astype(np.uint8)
+    hi = ((d >> np.uint16(8)) & np.uint16(0xFF)).astype(np.uint8)
+    return lo.tobytes() + hi.tobytes()
 
 
-def upload_kv_key(key_name, gz_bytes):
+def _delta_shuffle_u8(arr_u8):
+    b = np.ascontiguousarray(arr_u8, dtype=np.uint8).ravel()
+    if b.size == 0:
+        return b""
+    d = np.empty_like(b)
+    d[0] = b[0]
+    if b.size > 1:
+        d[1:] = (b[1:].astype(np.int16) - b[:-1].astype(np.int16)).astype(np.uint8)
+    return d.tobytes()
+
+
+def _pack_kwb3_header(
+    lat_min,
+    lat_step,
+    num_lat,
+    lon_min,
+    lon_step,
+    num_lng,
+    num_steps,
+    step_hours,
+    first_step_epoch_sec,
+    model_label,
+    generated_at_utc,
+    flags,
+):
+    model_bytes = model_label.encode("utf-8")
+    gen_bytes = generated_at_utc.encode("utf-8")
+    fixed = KWB3_HEADER_STRUCT.pack(
+        KWB3_MAGIC,
+        KWB3_VERSION,
+        flags,
+        0,  # reserved
+        float(lat_min),
+        float(lat_step),
+        int(num_lat),
+        float(lon_min),
+        float(lon_step),
+        int(num_lng),
+        int(num_steps),
+        int(step_hours),
+        int(first_step_epoch_sec),
+    )
+    return (
+        fixed
+        + KWB3_LEN_STRUCT.pack(len(model_bytes))
+        + model_bytes
+        + KWB3_LEN_STRUCT.pack(len(gen_bytes))
+        + gen_bytes
+    )
+
+
+def _as_i16_array(values, expected_len):
+    arr = np.asarray(values, dtype="<i2").ravel()
+    if arr.size != expected_len:
+        raise ValueError(f"Expected {expected_len} int16 elements, got {arr.size}")
+    return arr
+
+
+def _as_u8_array(values, expected_len):
+    arr = np.asarray(values, dtype=np.uint8).ravel()
+    if arr.size != expected_len:
+        raise ValueError(f"Expected {expected_len} uint8 elements, got {arr.size}")
+    return arr
+
+
+def validate_chunk_steps(steps, expected_steps, label):
+    if len(steps) != expected_steps:
+        raise RuntimeError(f"[{label}] expected {expected_steps} steps, got {len(steps)}")
+    valid_steps = 0
+    for idx, st in enumerate(steps):
+        u_arr = np.asarray(st["u10"], dtype="<i2")
+        v_arr = np.asarray(st["v10"], dtype="<i2")
+        if np.any(u_arr == -32768) or np.any(v_arr == -32768):
+            raise RuntimeError(f"[{label}] NaN sentinel in wind step {idx}")
+        spd = np.hypot(u_arr.astype(np.float32) / 10.0, v_arr.astype(np.float32) / 10.0)
+        if np.isnan(spd).any() or np.max(spd) > 250.0:
+            raise RuntimeError(f"[{label}] invalid wind spike/NaN in step {idx}")
+        if np.max(spd) >= 5.0:
+            valid_steps += 1
+    min_valid = max(1, expected_steps // 2)
+    if valid_steps < min_valid:
+        raise RuntimeError(f"[{label}] too many empty wind steps ({valid_steps}/{expected_steps})")
+
+
+def encode_kwb3_gzip(
+    *,
+    lat_min,
+    lat_step,
+    num_lat,
+    lon_min,
+    lon_step,
+    num_lng,
+    steps,
+    step_hours,
+    first_step_epoch_sec,
+    model_label,
+    generated_at_utc,
+    wraps_longitude,
+    expected_steps=None,
+    label="chunk",
+):
+    if expected_steps is not None:
+        validate_chunk_steps(steps, expected_steps, label)
+    num_steps = len(steps)
+    pts_per_step = int(num_lat) * int(num_lng)
+    total = num_steps * pts_per_step
+    has_conf = bool(steps) and all("conf" in st and st["conf"] is not None for st in steps)
+
+    # Field-major arrays (step -> lat -> lon row-major)
+    i16_fields = {}
+    for key in KWB3_INT16_FIELDS:
+        i16_fields[key] = np.concatenate([_as_i16_array(st[key], pts_per_step) for st in steps])
+    u8_fields = {}
+    for key in KWB3_UINT8_FIELDS:
+        u8_fields[key] = np.concatenate([_as_u8_array(st[key], pts_per_step) for st in steps])
+    # sun is stored as int16 LE (scale 1.0, -32768=NaN) so values 0..1200 W/m2 are lossless
+    sun_arr = np.concatenate([_as_i16_array(st["sun"], pts_per_step) for st in steps])
+    conf_arr = (
+        np.concatenate([_as_u8_array(st["conf"], pts_per_step) for st in steps])
+        if has_conf
+        else None
+    )
+
+    ordered_fields = [
+        ("i16", i16_fields["u10"]),
+        ("i16", i16_fields["v10"]),
+        ("i16", i16_fields["gust"]),
+        ("i16", i16_fields["rain"]),
+        ("i16", i16_fields["temp"]),
+        ("u8", u8_fields["snow"]),
+        ("u8", u8_fields["cloud"]),
+        ("i16", sun_arr),
+    ]
+    if has_conf and conf_arr is not None:
+        ordered_fields.append(("u8", conf_arr))
+
+    base_flags = (KWB3_FLAG_HAS_CONF if has_conf else 0) | (
+        KWB3_FLAG_WRAPS_LON if wraps_longitude else 0
+    )
+
+    raw_payload = b"".join(arr.tobytes() for _, arr in ordered_fields)
+    raw_hdr = _pack_kwb3_header(
+        lat_min, lat_step, num_lat, lon_min, lon_step, num_lng,
+        num_steps, step_hours, first_step_epoch_sec,
+        model_label, generated_at_utc, base_flags,
+    )
+    gz_raw = gzip.compress(raw_hdr + raw_payload, compresslevel=6)
+
+    shuf_parts = []
+    for kind, arr in ordered_fields:
+        if kind == "i16":
+            shuf_parts.append(_delta_byte_shuffle_i16(arr))
+        else:
+            shuf_parts.append(_delta_shuffle_u8(arr))
+    shuf_payload = b"".join(shuf_parts)
+    shuf_hdr = _pack_kwb3_header(
+        lat_min, lat_step, num_lat, lon_min, lon_step, num_lng,
+        num_steps, step_hours, first_step_epoch_sec,
+        model_label, generated_at_utc, base_flags | KWB3_FLAG_DELTA_BYTE_SHUFFLE,
+    )
+    gz_shuf = gzip.compress(shuf_hdr + shuf_payload, compresslevel=6)
+
+    if len(gz_shuf) < len(gz_raw):
+        chosen, mode = gz_shuf, "delta+shuffle"
+    else:
+        chosen, mode = gz_raw, "raw"
+
+    if len(chosen) > 24 * 1024 * 1024:
+        raise RuntimeError(f"[{label}] gzipped KWB3 exceeds 24 MiB KV limit ({len(chosen)} bytes)")
+    return chosen, mode
+
+
+def decode_kwb3_gzip(gz_bytes):
+    raw = gzip.decompress(gz_bytes)
+    (
+        magic, version, flags, reserved,
+        lat_min, lat_step, num_lat,
+        lon_min, lon_step, num_lng,
+        num_steps, step_hours, first_step_epoch_sec,
+    ) = KWB3_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != KWB3_MAGIC or version != KWB3_VERSION or reserved != 0:
+        raise ValueError(f"Invalid KWB3 header: magic={magic} version={version} reserved={reserved}")
+
+    pos = KWB3_HEADER_STRUCT.size
+    (model_len,) = KWB3_LEN_STRUCT.unpack_from(raw, pos)
+    pos += 2
+    model_label = raw[pos:pos + model_len].decode("utf-8")
+    pos += model_len
+    (gen_len,) = KWB3_LEN_STRUCT.unpack_from(raw, pos)
+    pos += 2
+    gen_utc = raw[pos:pos + gen_len].decode("utf-8")
+    pos += gen_len
+
+    has_conf = bool(flags & KWB3_FLAG_HAS_CONF)
+    wraps_lon = bool(flags & KWB3_FLAG_WRAPS_LON)
+    delta_shuf = bool(flags & KWB3_FLAG_DELTA_BYTE_SHUFFLE)
+    total = num_steps * num_lat * num_lng
+
+    def read_i16():
+        nonlocal pos
+        nbytes = total * 2
+        chunk = raw[pos:pos + nbytes]
+        pos += nbytes
+        if len(chunk) != nbytes:
+            raise ValueError("Truncated KWB3 int16 field")
+        if delta_shuf:
+            lo = np.frombuffer(chunk[:total], dtype=np.uint8).astype(np.uint16)
+            hi = np.frombuffer(chunk[total:], dtype=np.uint8).astype(np.uint16)
+            deltas = lo | (hi << np.uint16(8))
+            u16 = np.cumsum(deltas, dtype=np.uint64).astype("<u2")
+            return u16.view("<i2")
+        return np.frombuffer(chunk, dtype="<i2").copy()
+
+    def read_u8():
+        nonlocal pos
+        chunk = raw[pos:pos + total]
+        pos += total
+        if len(chunk) != total:
+            raise ValueError("Truncated KWB3 uint8 field")
+        if delta_shuf:
+            deltas = np.frombuffer(chunk, dtype=np.uint8)
+            return np.cumsum(deltas, dtype=np.uint64).astype(np.uint8)
+        return np.frombuffer(chunk, dtype=np.uint8).copy()
+
+    fields = {
+        "u10": read_i16(),
+        "v10": read_i16(),
+        "gust": read_i16(),
+        "rain": read_i16(),
+        "temp": read_i16(),
+        "snow": read_u8(),
+        "cloud": read_u8(),
+        "sun": read_i16(),
+    }
+    if has_conf:
+        fields["conf"] = read_u8()
+    if pos != len(raw):
+        raise ValueError(f"Trailing bytes in KWB3 payload: {len(raw) - pos}")
+
+    return {
+        "flags": flags,
+        "hasConf": has_conf,
+        "wrapsLongitude": wraps_lon,
+        "deltaByteShuffle": delta_shuf,
+        "latMin": lat_min,
+        "latStep": lat_step,
+        "numLat": num_lat,
+        "lonMin": lon_min,
+        "lonStep": lon_step,
+        "numLng": num_lng,
+        "numSteps": num_steps,
+        "stepHours": step_hours,
+        "firstStepEpochSec": first_step_epoch_sec,
+        "model": model_label,
+        "generatedAtUtc": gen_utc,
+        "fields": fields,
+    }
+
+
+def _iso_utc_to_epoch_sec(iso_str):
+    dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return int(round(dt.timestamp()))
+
+
+# ---------------------------------------------------------------------------
+# CLOUDFLARE KV UPLOAD + MANIFEST MANAGEMENT
+# ---------------------------------------------------------------------------
+def _cf_kv_url(key_name):
     account_id = os.environ["CF_ACCOUNT_ID"].strip()
     namespace_id = os.environ["CF_KV_NAMESPACE_ID"].strip()
-    api_token = os.environ["CF_API_TOKEN"].strip()
-
-    url = (
+    return (
         f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
         f"/storage/kv/namespaces/{namespace_id}/values/{key_name}"
     )
+
+
+def fetch_existing_manifest():
+    if not os.environ.get("CF_ACCOUNT_ID"):
+        return {"schemaVersion": 3, "files": {}}
+    api_token = os.environ["CF_API_TOKEN"].strip()
     req = urllib.request.Request(
-        url,
-        data=gz_bytes,
+        _cf_kv_url("manifest.json"),
+        headers={"Authorization": f"Bearer {api_token}", "User-Agent": UA},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+            if isinstance(parsed, dict) and isinstance(parsed.get("files"), dict):
+                return parsed
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            print(f"Warning: could not fetch existing manifest.json (HTTP {exc.code})")
+    except Exception as exc:
+        print(f"Warning: could not fetch existing manifest.json ({exc})")
+    return {"schemaVersion": 3, "files": {}}
+
+
+def upload_kv_key(key_name, body_bytes, content_type="application/octet-stream"):
+    api_token = os.environ["CF_API_TOKEN"].strip()
+    req = urllib.request.Request(
+        _cf_kv_url(key_name),
+        data=body_bytes,
         headers={
             "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/octet-stream",
+            "Content-Type": content_type,
             "User-Agent": UA,
         },
         method="PUT",
@@ -503,39 +830,13 @@ def upload_kv_key(key_name, gz_bytes):
         result = json.loads(resp.read().decode("utf-8"))
         if not result.get("success"):
             raise RuntimeError(f"Workers KV upload failed for {key_name}: {result}")
-    print(f"Uploaded '{key_name}' ({len(gz_bytes) / (1024 * 1024):.2f} MB gzipped) to Cloudflare KV.")
-
-
-def build_payload_envelope(model_label, times_utc, reg_lats, reg_lons, reg_steps, glb_lats, glb_lons, glb_steps):
-    return {
-        "schemaVersion": 2,
-        "model": model_label,
-        "generatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "timesUtc": times_utc,
-        "regional": {
-            "latMin": REG_LAT_MIN,
-            "latStep": REG_LAT_STEP,
-            "numLat": len(reg_lats),
-            "lonMin": REG_LON_MIN,
-            "lonStep": REG_LON_STEP,
-            "numLng": len(reg_lons),
-            "wrapsLongitude": False,
-            "steps": reg_steps,
-        },
-        "global": {
-            "latMin": GLB_LAT_MIN,
-            "latStep": GLB_LAT_STEP,
-            "numLat": len(glb_lats),
-            "lonMin": GLB_LON_MIN,
-            "lonStep": GLB_LON_STEP,
-            "numLng": len(glb_lons),
-            "wrapsLongitude": True,
-            "steps": glb_steps,
-        },
-    }
+    print(f"Uploaded '{key_name}' ({len(body_bytes) / 1024:.1f} KB) to Cloudflare KV.")
 
 
 def main():
+    if eccodes is None:
+        raise RuntimeError("eccodes Python package is required to run the pipeline.")
+
     t0 = time.time()
     ecmwf_run = find_latest_ecmwf_run()
     gdps_run, gdps_stamp = find_latest_gdps_run()
@@ -561,6 +862,7 @@ def main():
     glb_lons = np.arange(GLB_LON_MIN, GLB_LON_MAX + 1e-6, GLB_LON_STEP)
 
     times_utc = []
+    step_epochs = []
     blend_reg, blend_glb = [], []
     ecmwf_reg, ecmwf_glb = [], []
     gdps_reg, gdps_glb = [], []
@@ -571,6 +873,7 @@ def main():
     for fhour in FORECAST_HOURS:
         valid_dt = base_run + timedelta(hours=fhour)
         times_utc.append(valid_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        step_epochs.append(int(round(valid_dt.timestamp())))
 
         e_data, d_data, g_data = {}, {}, {}
 
@@ -612,47 +915,99 @@ def main():
             gfs_reg.append(build_single_model_step(g_data, reg_lats, reg_lons, gfs_reg[-1] if gfs_reg else None))
             gfs_glb.append(build_single_model_step(g_data, glb_lats, glb_lons, gfs_glb[-1] if gfs_glb else None))
 
-    outputs = {
-        "global_wind_uv.json": build_payload_envelope(
-            "Smart Blend: " + " + ".join(active_models),
-            times_utc, reg_lats, reg_lons, blend_reg, glb_lats, glb_lons, blend_glb,
-        )
-    }
+    gen_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    model_sets = [
+        ("blend", "Smart Blend: " + " + ".join(active_models), blend_glb, blend_reg),
+    ]
     if ecmwf_run:
-        outputs["wind_ecmwf.json"] = build_payload_envelope(
-            f"ECMWF IFS 9km ({ecmwf_run.strftime('%Hz')})",
-            times_utc, reg_lats, reg_lons, ecmwf_reg, glb_lats, glb_lons, ecmwf_glb,
-        )
+        model_sets.append(("ecmwf", f"ECMWF IFS 9km ({ecmwf_run.strftime('%Hz')})", ecmwf_glb, ecmwf_reg))
     if gdps_run:
-        outputs["wind_gdps.json"] = build_payload_envelope(
-            f"CMC GDPS 15km ({gdps_run.strftime('%Hz')})",
-            times_utc, reg_lats, reg_lons, gdps_reg, glb_lats, glb_lons, gdps_glb,
-        )
+        model_sets.append(("gdps", f"CMC GDPS 15km ({gdps_run.strftime('%Hz')})", gdps_glb, gdps_reg))
     if gfs_run:
-        outputs["wind_gfs.json"] = build_payload_envelope(
-            f"NOAA GFS 27km ({gfs_run.strftime('%Hz')})",
-            times_utc, reg_lats, reg_lons, gfs_reg, glb_lats, glb_lons, gfs_glb,
-        )
+        model_sets.append(("gfs", f"NOAA GFS 27km ({gfs_run.strftime('%Hz')})", gfs_glb, gfs_reg))
 
-    print(f"All models processed in {time.time() - t0:.1f}s. Validating & uploading...")
+    print(f"All models processed in {time.time() - t0:.1f}s. Encoding KWB3 chunks & uploading...")
 
+    manifest = fetch_existing_manifest()
+    manifest["schemaVersion"] = 3
+    manifest["updatedAtUtc"] = gen_utc
+    files_meta = manifest.setdefault("files", {})
+
+    use_cf = bool(os.environ.get("CF_ACCOUNT_ID"))
     uploaded_count = 0
-    for kv_key, payload_obj in outputs.items():
-        try:
-            gz_data = validate_and_compress(payload_obj, kv_key)
-            if os.environ.get("CF_ACCOUNT_ID"):
-                upload_kv_key(kv_key, gz_data)
-            else:
-                out_path = f"/tmp/{kv_key}.gz"
-                with open(out_path, "wb") as f:
-                    f.write(gz_data)
-                print(f"Saved locally: {out_path} ({len(gz_data) / (1024 * 1024):.2f} MB)")
-            uploaded_count += 1
-        except Exception as exc:
-            print(f"Warning: skipped uploading '{kv_key}' ({exc})")
+
+    for m_id, model_label, glb_steps, reg_steps in model_sets:
+        chunk_specs = [
+            (
+                f"glb_{m_id}_d1.kwb",
+                GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
+                GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
+                glb_steps[:D1_STEP_COUNT], step_epochs[0], True, D1_STEP_COUNT,
+            ),
+            (
+                f"glb_{m_id}_d2.kwb",
+                GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
+                GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
+                glb_steps[D1_STEP_COUNT:], step_epochs[D1_STEP_COUNT], True, D2_STEP_COUNT,
+            ),
+            (
+                f"reg_{m_id}.kwb",
+                REG_LAT_MIN, REG_LAT_STEP, len(reg_lats),
+                REG_LON_MIN, REG_LON_STEP, len(reg_lons),
+                reg_steps, step_epochs[0], False, len(FORECAST_HOURS),
+            ),
+        ]
+
+        for kv_key, lat_min, lat_step, num_lat, lon_min, lon_step, num_lng, steps, first_epoch, wraps, expected_n in chunk_specs:
+            try:
+                gz_data, mode = encode_kwb3_gzip(
+                    lat_min=lat_min,
+                    lat_step=lat_step,
+                    num_lat=num_lat,
+                    lon_min=lon_min,
+                    lon_step=lon_step,
+                    num_lng=num_lng,
+                    steps=steps,
+                    step_hours=STEP_HOURS,
+                    first_step_epoch_sec=first_epoch,
+                    model_label=model_label,
+                    generated_at_utc=gen_utc,
+                    wraps_longitude=wraps,
+                    expected_steps=expected_n,
+                    label=kv_key,
+                )
+                ver = hashlib.sha256(gz_data).hexdigest()[:16]
+                if use_cf:
+                    upload_kv_key(kv_key, gz_data, content_type="application/octet-stream")
+                else:
+                    out_path = f"/tmp/{kv_key}"
+                    with open(out_path, "wb") as f:
+                        f.write(gz_data)
+                    print(f"Saved locally: {out_path} ({len(gz_data) / 1024:.1f} KB, {mode}, ver={ver})")
+
+                files_meta[kv_key] = {
+                    "ver": ver,
+                    "bytes": len(gz_data),
+                    "model": model_label,
+                    "generatedAtUtc": gen_utc,
+                    "steps": len(steps),
+                    "firstEpochSec": first_epoch,
+                }
+                uploaded_count += 1
+            except Exception as exc:
+                print(f"Warning: skipped uploading '{kv_key}' ({exc})")
 
     if uploaded_count == 0:
-        raise RuntimeError("No valid weather payloads could be uploaded.")
+        raise RuntimeError("No valid KWB3 weather chunks could be uploaded.")
+
+    manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    if use_cf:
+        upload_kv_key("manifest.json", manifest_bytes, content_type="application/json")
+    else:
+        out_path = "/tmp/manifest.json"
+        with open(out_path, "wb") as f:
+            f.write(manifest_bytes)
+        print(f"Saved locally: {out_path} ({len(manifest_bytes)} bytes)")
 
 
 if __name__ == "__main__":

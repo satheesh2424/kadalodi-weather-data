@@ -158,6 +158,31 @@ def sample_regular_latlon_grid(field_tuple, target_lats, target_lons):
 # ---------------------------------------------------------------------------
 # MODEL 1: ECMWF IFS 0.1 deg (~9 km)
 # ---------------------------------------------------------------------------
+ECMWF_BASES = (
+    "https://data.ecmwf.int/forecasts",
+    "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
+)
+
+
+def _ecmwf_get(rel_path, byte_range=None, timeout=45, retries=3, pace=0.15, preferred_base=None):
+    bases = list(ECMWF_BASES)
+    if preferred_base in bases:
+        bases.remove(preferred_base)
+        bases.insert(0, preferred_base)
+    last_err = None
+    for base_url in bases:
+        url = f"{base_url}/{rel_path}"
+        try:
+            data = http_get(url, byte_range=byte_range, timeout=timeout, retries=retries, pace=pace)
+            return data, base_url
+        except Exception as exc:
+            last_err = exc
+            if base_url != bases[-1]:
+                print(f"ECMWF fallback from {base_url} for {rel_path}: {exc}", flush=True)
+            continue
+    raise last_err
+
+
 def find_latest_ecmwf_run():
     now = datetime.now(timezone.utc)
     seen = set()
@@ -171,10 +196,10 @@ def find_latest_ecmwf_run():
         ymd = run_dt.strftime("%Y%m%d")
         hh = f"{cycle:02d}"
         stamp = run_dt.strftime("%Y%m%d%H0000")
-        test_idx = f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{hh}z/ifs/0p1/oper/{stamp}-144h-oper-fc-sfc.index"
+        test_rel = f"{ymd}/{hh}z/ifs/0p1/oper/{stamp}-144h-oper-fc-sfc.index"
         try:
-            http_get(test_idx, timeout=20, retries=5, pace=0.3)
-            print(f"ECMWF probe {ymd}/{hh}z -> OK", flush=True)
+            _, used_base = _ecmwf_get(test_rel, timeout=20, retries=3, pace=0.3)
+            print(f"ECMWF probe {ymd}/{hh}z via {used_base} -> OK", flush=True)
             return run_dt
         except Exception as exc:
             print(f"ECMWF probe {ymd}/{hh}z failed: {exc}", flush=True)
@@ -186,8 +211,9 @@ def fetch_ecmwf_step(run_dt, fhour, prev_accum):
     ymd = run_dt.strftime("%Y%m%d")
     hh = f"{run_dt.hour:02d}"
     stamp = run_dt.strftime("%Y%m%d%H0000")
-    base = f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{hh}z/ifs/0p1/oper/{stamp}-{fhour}h-oper-fc-sfc"
-    idx_lines = http_get(base + ".index", timeout=25, retries=4, pace=0.12).decode("utf-8").strip().splitlines()
+    rel_base = f"{ymd}/{hh}z/ifs/0p1/oper/{stamp}-{fhour}h-oper-fc-sfc"
+    idx_raw, used_base = _ecmwf_get(rel_base + ".index", timeout=25, retries=3, pace=0.12)
+    idx_lines = idx_raw.decode("utf-8").strip().splitlines()
 
     wanted_params = {"10u", "10v", "10fg", "tp", "sf", "2t", "tcc", "ssrd"}
     ranges = []
@@ -212,7 +238,14 @@ def fetch_ecmwf_step(run_dt, fhour, prev_accum):
 
     out = {}
     for s, e in merged:
-        chunk = http_get(base + ".grib2", byte_range=(s, e), timeout=45, retries=4, pace=0.15)
+        chunk, used_base = _ecmwf_get(
+            rel_base + ".grib2",
+            byte_range=(s, e),
+            timeout=45,
+            retries=3,
+            pace=0.15,
+            preferred_base=used_base,
+        )
         for short_name, lat_n, lon_f, arr in decode_grib_messages(chunk):
             if short_name == "10u":
                 out["u10"] = (lat_n, lon_f, arr * 3.6)

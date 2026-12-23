@@ -160,18 +160,24 @@ def sample_regular_latlon_grid(field_tuple, target_lats, target_lons):
 # ---------------------------------------------------------------------------
 def find_latest_ecmwf_run():
     now = datetime.now(timezone.utc)
+    seen = set()
     for back_hours in range(7, 37, 6):
         cand = now - timedelta(hours=back_hours)
         cycle = 12 if cand.hour >= 12 else 0
         run_dt = cand.replace(hour=cycle, minute=0, second=0, microsecond=0)
+        if run_dt in seen:
+            continue
+        seen.add(run_dt)
         ymd = run_dt.strftime("%Y%m%d")
         hh = f"{cycle:02d}"
         stamp = run_dt.strftime("%Y%m%d%H0000")
         test_idx = f"https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/{ymd}/{hh}z/ifs/0p1/oper/{stamp}-144h-oper-fc-sfc.index"
         try:
-            http_get(test_idx, timeout=15, retries=2, pace=0.05)
+            http_get(test_idx, timeout=20, retries=5, pace=0.3)
+            print(f"ECMWF probe {ymd}/{hh}z -> OK", flush=True)
             return run_dt
-        except Exception:
+        except Exception as exc:
+            print(f"ECMWF probe {ymd}/{hh}z failed: {exc}", flush=True)
             continue
     return None
 

@@ -17,5 +17,8 @@
     "GH_REPO": "satheesh2424/kadalodi-weather-data",
     "GH_WORKFLOW_FILE": "update_wind.yml",
     "GH_WORKFLOW_REF": "main"
+  },
+  "observability": {
+    "enabled": true
   }
 }

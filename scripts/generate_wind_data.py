@@ -22,6 +22,11 @@ FORECAST_HOURS = list(range(3, 145, 3))
 STEP_HOURS = 3
 D1_STEP_COUNT = 8   # First 24h (indices 0..7)
 D2_STEP_COUNT = 40  # Days 2-6 (indices 8..47)
+REG_STEP_COUNT = len(FORECAST_HOURS)  # 48
+MIN_FETCHED_D1_STEPS = 6    # Require >= 6/8 real non-None steps before frame copying
+MIN_FETCHED_D2_STEPS = 24   # Require >= 24/40 real non-None steps before frame copying
+MIN_FETCHED_REG_STEPS = 29  # Require >= 29/48 real non-None steps before frame copying
+MAX_BASE_CYCLE_LAG_HOURS = 18
 UA = "KadalodiMarineNav-Pipeline/4.0"
 
 # Regional Grid: India & Northern Indian Ocean at 0.25 deg (~27 km)
@@ -833,6 +838,180 @@ def upload_kv_key(key_name, body_bytes, content_type="application/octet-stream")
     print(f"Uploaded '{key_name}' ({len(body_bytes) / 1024:.1f} KB) to Cloudflare KV.")
 
 
+def format_iso_z(dt):
+    if dt is None:
+        return "none"
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def has_valid_wind_fields(fields):
+    return bool(fields) and "u10" in fields and "v10" in fields
+
+
+def select_base_cycle(ecmwf_run, gdps_run, gfs_run, max_lag_hours=MAX_BASE_CYCLE_LAG_HOURS):
+    """Anchor base_cycle to the newest healthy cycle and mark stale models (> max_lag_hours behind).
+
+    Anchoring to the newest healthy cycle prevents a stale/failing model from dragging
+    base_cycle backward and causing healthy models' d1 steps (0..7) to miss 3 <= off <= 144.
+    Stale models are returned separately so they can be excluded cleanly from d1 blending.
+    """
+    runs = {
+        "ecmwf": ecmwf_run,
+        "gdps": gdps_run,
+        "gfs": gfs_run,
+    }
+    available = {m: dt.astimezone(timezone.utc) for m, dt in runs.items() if dt is not None}
+    if not available:
+        return None, set(), set()
+
+    newest = max(available.values())
+    fresh_models = set()
+    stale_models = set()
+    for m, dt in available.items():
+        lag_hours = (newest - dt).total_seconds() / 3600.0
+        if lag_hours <= max_lag_hours:
+            fresh_models.add(m)
+        else:
+            stale_models.add(m)
+
+    return newest, fresh_models, stale_models
+
+
+def count_fetched_steps(flags_list):
+    d1_ok = sum(1 for ok in flags_list[:D1_STEP_COUNT] if ok)
+    d2_ok = sum(1 for ok in flags_list[D1_STEP_COUNT:] if ok)
+    reg_ok = sum(1 for ok in flags_list if ok)
+    return d1_ok, d2_ok, reg_ok
+
+
+def validate_fetched_counts(d1_ok, d2_ok, reg_ok):
+    failures = []
+    if d1_ok < MIN_FETCHED_D1_STEPS:
+        failures.append(f"d1={d1_ok}/{D1_STEP_COUNT} < {MIN_FETCHED_D1_STEPS}")
+    if d2_ok < MIN_FETCHED_D2_STEPS:
+        failures.append(f"d2={d2_ok}/{D2_STEP_COUNT} < {MIN_FETCHED_D2_STEPS}")
+    if reg_ok < MIN_FETCHED_REG_STEPS:
+        failures.append(f"reg={reg_ok}/{REG_STEP_COUNT} < {MIN_FETCHED_REG_STEPS}")
+    return len(failures) == 0, ", ".join(failures)
+
+
+def prepare_and_publish_model_atomic(
+    *,
+    m_id,
+    model_label,
+    glb_steps,
+    reg_steps,
+    fetched_d1,
+    fetched_d2,
+    fetched_reg,
+    glb_lats,
+    glb_lons,
+    reg_lats,
+    reg_lons,
+    step_epochs,
+    gen_utc,
+    files_meta,
+    use_cf,
+    upload_fn=None,
+):
+    """Validate real fetched counts and encode all 3 KWB3 chunks FIRST.
+
+    Only uploads all 3 chunks and updates all 3 manifest.json entries if ALL 3 pass.
+    If any check/chunk fails, skips ALL 3 so the previous matched-time set stays intact.
+    """
+    print(
+        f"[{m_id}] real fetched steps: "
+        f"d1={fetched_d1}/{D1_STEP_COUNT}, "
+        f"d2={fetched_d2}/{D2_STEP_COUNT}, "
+        f"reg={fetched_reg}/{REG_STEP_COUNT}"
+    )
+    counts_ok, reason = validate_fetched_counts(fetched_d1, fetched_d2, fetched_reg)
+    if not counts_ok:
+        print(
+            f"Warning: skipping ALL 3 chunks for '{m_id}' due to insufficient "
+            f"real fetched steps ({reason}); preserving previous KV set."
+        )
+        return False, 0
+
+    chunk_specs = [
+        (
+            f"glb_{m_id}_d1.kwb",
+            GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
+            GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
+            glb_steps[:D1_STEP_COUNT], step_epochs[0], True, D1_STEP_COUNT,
+        ),
+        (
+            f"glb_{m_id}_d2.kwb",
+            GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
+            GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
+            glb_steps[D1_STEP_COUNT:], step_epochs[D1_STEP_COUNT], True, D2_STEP_COUNT,
+        ),
+        (
+            f"reg_{m_id}.kwb",
+            REG_LAT_MIN, REG_LAT_STEP, len(reg_lats),
+            REG_LON_MIN, REG_LON_STEP, len(reg_lons),
+            reg_steps, step_epochs[0], False, REG_STEP_COUNT,
+        ),
+    ]
+
+    encoded = []
+    for kv_key, lat_min, lat_step, num_lat, lon_min, lon_step, num_lng, steps, first_epoch, wraps, expected_n in chunk_specs:
+        try:
+            gz_data, mode = encode_kwb3_gzip(
+                lat_min=lat_min,
+                lat_step=lat_step,
+                num_lat=num_lat,
+                lon_min=lon_min,
+                lon_step=lon_step,
+                num_lng=num_lng,
+                steps=steps,
+                step_hours=STEP_HOURS,
+                first_step_epoch_sec=first_epoch,
+                model_label=model_label,
+                generated_at_utc=gen_utc,
+                wraps_longitude=wraps,
+                expected_steps=expected_n,
+                label=kv_key,
+            )
+            ver = hashlib.sha256(gz_data).hexdigest()[:16]
+            encoded.append((kv_key, gz_data, mode, ver, len(steps), first_epoch))
+        except Exception as exc:
+            print(
+                f"Warning: skipping ALL 3 chunks for '{m_id}' because '{kv_key}' "
+                f"failed validation/encoding ({exc}); preserving previous KV set."
+            )
+            return False, 0
+
+    uploader = upload_fn or upload_kv_key
+    staged_meta = {}
+    try:
+        for kv_key, gz_data, mode, ver, step_count, first_epoch in encoded:
+            if use_cf:
+                uploader(kv_key, gz_data, content_type="application/octet-stream")
+            else:
+                out_path = f"/tmp/{kv_key}"
+                with open(out_path, "wb") as f:
+                    f.write(gz_data)
+                print(f"Saved locally: {out_path} ({len(gz_data) / 1024:.1f} KB, {mode}, ver={ver})")
+            staged_meta[kv_key] = {
+                "ver": ver,
+                "bytes": len(gz_data),
+                "model": model_label,
+                "generatedAtUtc": gen_utc,
+                "steps": step_count,
+                "firstEpochSec": first_epoch,
+            }
+    except Exception as exc:
+        print(
+            f"Warning: upload failed for '{m_id}' ({exc}); "
+            f"leaving manifest entries for '{m_id}' unchanged."
+        )
+        return False, 0
+
+    files_meta.update(staged_meta)
+    return True, len(encoded)
+
+
 def main():
     if eccodes is None:
         raise RuntimeError("eccodes Python package is required to run the pipeline.")
@@ -845,16 +1024,28 @@ def main():
     if not ecmwf_run and not gdps_run and not gfs_run:
         raise RuntimeError("All 3 weather servers unavailable; aborting update safely.")
 
-    active_models = []
-    if ecmwf_run:
-        active_models.append(f"ECMWF-9km ({ecmwf_run.strftime('%Hz')})")
-    if gdps_run:
-        active_models.append(f"GDPS-15km ({gdps_run.strftime('%Hz')})")
-    if gfs_run:
-        active_models.append(f"GFS-27km ({gfs_run.strftime('%Hz')})")
+    base_run, fresh_models, stale_models = select_base_cycle(ecmwf_run, gdps_run, gfs_run)
+    print(
+        f"Model Runs: ecmwf_run={format_iso_z(ecmwf_run)} "
+        f"gdps_run={format_iso_z(gdps_run)} "
+        f"gfs_run={format_iso_z(gfs_run)} "
+        f"| base_cycle={format_iso_z(base_run)}"
+    )
+    if stale_models:
+        print(
+            f"Excluding stale model(s) from d1 blend (>{MAX_BASE_CYCLE_LAG_HOURS}h lag): "
+            f"{', '.join(sorted(stale_models))}"
+        )
 
-    base_run = ecmwf_run or gdps_run or gfs_run
-    print(f"Active Blend Sources: {' + '.join(active_models)} | Base Cycle: {base_run.isoformat()}")
+    active_models = []
+    if ecmwf_run and "ecmwf" in fresh_models:
+        active_models.append(f"ECMWF-9km ({format_iso_z(ecmwf_run)})")
+    if gdps_run and "gdps" in fresh_models:
+        active_models.append(f"GDPS-15km ({format_iso_z(gdps_run)})")
+    if gfs_run and "gfs" in fresh_models:
+        active_models.append(f"GFS-27km ({format_iso_z(gfs_run)})")
+
+    print(f"Active Blend Sources: {' + '.join(active_models)} | Base Cycle: {format_iso_z(base_run)}")
 
     reg_lats = np.arange(REG_LAT_MIN, REG_LAT_MAX + 1e-6, REG_LAT_STEP)
     reg_lons = np.arange(REG_LON_MIN, REG_LON_MAX + 1e-6, REG_LON_STEP)
@@ -868,9 +1059,16 @@ def main():
     gdps_reg, gdps_glb = [], []
     gfs_reg, gfs_glb = [], []
 
+    fetched_flags = {
+        "blend": [],
+        "ecmwf": [],
+        "gdps": [],
+        "gfs": [],
+    }
+
     ecmwf_accum, gdps_accum = {}, {}
 
-    for fhour in FORECAST_HOURS:
+    for step_idx, fhour in enumerate(FORECAST_HOURS):
         valid_dt = base_run + timedelta(hours=fhour)
         times_utc.append(valid_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
         step_epochs.append(int(round(valid_dt.timestamp())))
@@ -901,7 +1099,27 @@ def main():
                 except Exception as exc:
                     print(f"Warning: GFS +{g_off}h skipped ({exc})")
 
-        step_models = {"ecmwf": e_data, "gdps": d_data, "gfs": g_data}
+        if step_idx < D1_STEP_COUNT:
+            # Exclude stale models cleanly from d1 blending
+            step_models = {
+                "ecmwf": {} if "ecmwf" in stale_models else e_data,
+                "gdps": {} if "gdps" in stale_models else d_data,
+                "gfs": {} if "gfs" in stale_models else g_data,
+            }
+        else:
+            step_models = {"ecmwf": e_data, "gdps": d_data, "gfs": g_data}
+
+        # Track real fetched (non-None / valid u10+v10) steps BEFORE frame copying
+        fetched_flags["blend"].append(
+            any(has_valid_wind_fields(fields) for fields in step_models.values())
+        )
+        if ecmwf_run:
+            fetched_flags["ecmwf"].append(has_valid_wind_fields(e_data))
+        if gdps_run:
+            fetched_flags["gdps"].append(has_valid_wind_fields(d_data))
+        if gfs_run:
+            fetched_flags["gfs"].append(has_valid_wind_fields(g_data))
+
         blend_reg.append(build_blended_step(step_models, reg_lats, reg_lons))
         blend_glb.append(build_blended_step(step_models, glb_lats, glb_lons))
 
@@ -926,7 +1144,7 @@ def main():
     if gfs_run:
         model_sets.append(("gfs", f"NOAA GFS 27km ({gfs_run.strftime('%Hz')})", gfs_glb, gfs_reg))
 
-    print(f"All models processed in {time.time() - t0:.1f}s. Encoding KWB3 chunks & uploading...")
+    print(f"All models processed in {time.time() - t0:.1f}s. Validating & encoding KWB3 chunks atomically...")
 
     manifest = fetch_existing_manifest()
     manifest["schemaVersion"] = 3
@@ -937,65 +1155,25 @@ def main():
     uploaded_count = 0
 
     for m_id, model_label, glb_steps, reg_steps in model_sets:
-        chunk_specs = [
-            (
-                f"glb_{m_id}_d1.kwb",
-                GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
-                GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
-                glb_steps[:D1_STEP_COUNT], step_epochs[0], True, D1_STEP_COUNT,
-            ),
-            (
-                f"glb_{m_id}_d2.kwb",
-                GLB_LAT_MIN, GLB_LAT_STEP, len(glb_lats),
-                GLB_LON_MIN, GLB_LON_STEP, len(glb_lons),
-                glb_steps[D1_STEP_COUNT:], step_epochs[D1_STEP_COUNT], True, D2_STEP_COUNT,
-            ),
-            (
-                f"reg_{m_id}.kwb",
-                REG_LAT_MIN, REG_LAT_STEP, len(reg_lats),
-                REG_LON_MIN, REG_LON_STEP, len(reg_lons),
-                reg_steps, step_epochs[0], False, len(FORECAST_HOURS),
-            ),
-        ]
-
-        for kv_key, lat_min, lat_step, num_lat, lon_min, lon_step, num_lng, steps, first_epoch, wraps, expected_n in chunk_specs:
-            try:
-                gz_data, mode = encode_kwb3_gzip(
-                    lat_min=lat_min,
-                    lat_step=lat_step,
-                    num_lat=num_lat,
-                    lon_min=lon_min,
-                    lon_step=lon_step,
-                    num_lng=num_lng,
-                    steps=steps,
-                    step_hours=STEP_HOURS,
-                    first_step_epoch_sec=first_epoch,
-                    model_label=model_label,
-                    generated_at_utc=gen_utc,
-                    wraps_longitude=wraps,
-                    expected_steps=expected_n,
-                    label=kv_key,
-                )
-                ver = hashlib.sha256(gz_data).hexdigest()[:16]
-                if use_cf:
-                    upload_kv_key(kv_key, gz_data, content_type="application/octet-stream")
-                else:
-                    out_path = f"/tmp/{kv_key}"
-                    with open(out_path, "wb") as f:
-                        f.write(gz_data)
-                    print(f"Saved locally: {out_path} ({len(gz_data) / 1024:.1f} KB, {mode}, ver={ver})")
-
-                files_meta[kv_key] = {
-                    "ver": ver,
-                    "bytes": len(gz_data),
-                    "model": model_label,
-                    "generatedAtUtc": gen_utc,
-                    "steps": len(steps),
-                    "firstEpochSec": first_epoch,
-                }
-                uploaded_count += 1
-            except Exception as exc:
-                print(f"Warning: skipped uploading '{kv_key}' ({exc})")
+        f_d1, f_d2, f_reg = count_fetched_steps(fetched_flags[m_id])
+        _, model_uploaded = prepare_and_publish_model_atomic(
+            m_id=m_id,
+            model_label=model_label,
+            glb_steps=glb_steps,
+            reg_steps=reg_steps,
+            fetched_d1=f_d1,
+            fetched_d2=f_d2,
+            fetched_reg=f_reg,
+            glb_lats=glb_lats,
+            glb_lons=glb_lons,
+            reg_lats=reg_lats,
+            reg_lons=reg_lons,
+            step_epochs=step_epochs,
+            gen_utc=gen_utc,
+            files_meta=files_meta,
+            use_cf=use_cf,
+        )
+        uploaded_count += model_uploaded
 
     if uploaded_count == 0:
         raise RuntimeError("No valid KWB3 weather chunks could be uploaded.")

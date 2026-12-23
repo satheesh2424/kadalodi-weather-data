@@ -1,13 +1,15 @@
 name: Update Kadalodi 3-Model Weather to KV
 
 on:
-  schedule:
-    - cron: '25 */3 * * *'
   workflow_dispatch:
 
 jobs:
   build-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: update-kadalodi-wind
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

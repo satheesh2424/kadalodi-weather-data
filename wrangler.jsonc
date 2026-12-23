@@ -7,5 +7,15 @@
       "binding": "WEATHER_KV",
       "id": "17d6dd9a780147159f8b889f360c0596"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "25 */3 * * *"
+    ]
+  },
+  "vars": {
+    "GH_REPO": "satheesh2424/kadalodi-weather-data",
+    "GH_WORKFLOW_FILE": "update_wind.yml",
+    "GH_WORKFLOW_REF": "main"
+  }
 }

@@ -280,6 +280,27 @@ def fetch_ecmwf_step(run_dt, fhour, prev_accum):
 # MODEL 2: Environment Canada CMC GDPS 0.15 deg (~15 km) - 2026 Datamart
 # ---------------------------------------------------------------------------
 def find_latest_gdps_run():
+    now = datetime.now(timezone.utc)
+    for days_back in (0, 1):
+        day_dt = now - timedelta(days=days_back)
+        ymd = day_dt.strftime("%Y%m%d")
+        for hh in ("12", "00"):
+            cand_dt = day_dt.replace(hour=int(hh), minute=0, second=0, microsecond=0)
+            if cand_dt > now:
+                continue
+            dir_url = f"https://dd.weather.gc.ca/{ymd}/WXO-DD/model_gdps/15km/{hh}/144/"
+            try:
+                html = http_get(dir_url, timeout=15, retries=2, pace=0.05).decode("utf-8", errors="ignore")
+                matches = re.findall(r'(\d{8}T' + hh + r'Z)_MSC_GDPS_[^"\']+_LatLon0\.15_PT144H\.grib2', html)
+                if matches:
+                    latest_stamp = sorted(set(matches))[-1]
+                    run_dt = datetime.strptime(latest_stamp, "%Y%m%dT%HZ").replace(tzinfo=timezone.utc)
+                    print(f"GDPS probe {ymd}/{hh}z via WXO-DD -> OK ({latest_stamp})", flush=True)
+                    return run_dt, latest_stamp
+                print(f"GDPS probe {ymd}/{hh}z via WXO-DD -> no PT144H files", flush=True)
+            except Exception as exc:
+                print(f"GDPS probe {ymd}/{hh}z via WXO-DD failed: {exc}", flush=True)
+                continue
     for hh in ("12", "00"):
         dir_url = f"https://dd.weather.gc.ca/today/model_gdps/15km/{hh}/144/"
         try:
@@ -288,19 +309,40 @@ def find_latest_gdps_run():
             if matches:
                 latest_stamp = sorted(set(matches))[-1]
                 run_dt = datetime.strptime(latest_stamp, "%Y%m%dT%HZ").replace(tzinfo=timezone.utc)
+                print(f"GDPS probe today/{hh}z -> OK ({latest_stamp})", flush=True)
                 return run_dt, latest_stamp
-        except Exception:
+        except Exception as exc:
+            print(f"GDPS probe today/{hh}z failed: {exc}", flush=True)
             continue
     return None, None
 
 
 def fetch_gdps_step(run_dt, stamp_str, fhour, prev_accum):
+    ymd = run_dt.strftime("%Y%m%d")
     hh = f"{run_dt.hour:02d}"
     fh = f"{fhour:03d}"
-    base_dir = f"https://dd.weather.gc.ca/today/model_gdps/15km/{hh}/{fh}/"
-    html = http_get(base_dir, timeout=20, retries=3, pace=0.05).decode("utf-8", errors="ignore")
-    all_files = set(re.findall(rf'({re.escape(stamp_str)}_MSC_GDPS_[^"\']+_LatLon0\.15_PT{fh}H\.grib2)', html))
+    base_dir = None
+    all_files = set()
+    got_200 = False
+    last_err = None
+    for cand_dir in (
+        f"https://dd.weather.gc.ca/{ymd}/WXO-DD/model_gdps/15km/{hh}/{fh}/",
+        f"https://dd.weather.gc.ca/today/model_gdps/15km/{hh}/{fh}/",
+    ):
+        try:
+            html = http_get(cand_dir, timeout=20, retries=3, pace=0.05).decode("utf-8", errors="ignore")
+            got_200 = True
+            found = set(re.findall(rf'({re.escape(stamp_str)}_MSC_GDPS_[^"\']+_LatLon0\.15_PT{fh}H\.grib2)', html))
+            if found:
+                base_dir = cand_dir
+                all_files = found
+                break
+        except Exception as exc:
+            last_err = exc
+            continue
     if not all_files:
+        if not got_200 and last_err is not None:
+            raise last_err
         return {}
 
     patterns = {

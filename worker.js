@@ -52,24 +52,7 @@ function notModifiedResponse(etag, cacheControl) {
   return new Response(null, { status: 304, headers });
 }
 
-async function readManifestJson(env, cache, ctx) {
-  const manifestCacheKey = new Request("https://kadalodi-internal.local/manifest.json", {
-    method: "GET",
-  });
-  let cached = await cache.match(manifestCacheKey);
-  if (cached) {
-    try {
-      const text = await cached.text();
-      return {
-        text,
-        etag: cached.headers.get("ETag") || computeSimpleEtag(text),
-        json: JSON.parse(text),
-      };
-    } catch (_) {
-      // Fall through to KV read if cache entry is unreadable
-    }
-  }
-
+async function readManifestJson(env) {
   const rawText = await env.WEATHER_KV.get("manifest.json", { type: "text" });
   if (!rawText) return null;
 
@@ -81,15 +64,6 @@ async function readManifestJson(env, cache, ctx) {
   }
 
   const etag = computeSimpleEtag(rawText);
-  const cacheResp = new Response(rawText, {
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "public, max-age=120",
-      "ETag": etag,
-      ...CORS_HEADERS,
-    },
-  });
-  ctx.waitUntil(cache.put(manifestCacheKey, cacheResp));
   return { text: rawText, etag, json };
 }
 
@@ -113,20 +87,19 @@ export default {
     const url = new URL(request.url);
     const kvKey = url.pathname.replace(/^\/+/, "");
     const ifNoneMatch = request.headers.get("If-None-Match");
-    const cache = caches.default;
 
-    // Route 1: /manifest.json
+    // Route 1: /manifest.json (no edge cache timer)
     if (kvKey === "manifest.json") {
-      const manifest = await readManifestJson(env, cache, ctx);
+      const manifest = await readManifestJson(env);
       if (!manifest) {
         return new Response("Manifest warming up", { status: 503, headers: CORS_HEADERS });
       }
       if (ifNoneMatchMatches(ifNoneMatch, manifest.etag)) {
-        return notModifiedResponse(manifest.etag, "public, max-age=120");
+        return notModifiedResponse(manifest.etag, "no-store");
       }
       const headers = {
         "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": "public, max-age=120",
+        "Cache-Control": "no-store",
         "ETag": manifest.etag,
         ...CORS_HEADERS,
       };
@@ -141,29 +114,12 @@ export default {
     const acceptEncoding = request.headers.get("Accept-Encoding") || "";
     const clientSupportsGzip = acceptEncoding.toLowerCase().includes("gzip");
 
-    const cacheUrl = new URL(`${url.origin}/${kvKey}`);
-    cacheUrl.searchParams.set("_gz", clientSupportsGzip ? "1" : "0");
-    const cacheKey = new Request(cacheUrl.toString(), { method: "GET" });
-
-    // Edge cache HIT: validate ETag without touching KV
-    const cached = await cache.match(cacheKey);
-    if (cached) {
-      const cachedEtag = cached.headers.get("ETag");
-      if (cachedEtag && ifNoneMatchMatches(ifNoneMatch, cachedEtag)) {
-        return notModifiedResponse(cachedEtag, "public, max-age=900");
-      }
-      if (request.method === "HEAD") {
-        return new Response(null, { status: cached.status, headers: cached.headers });
-      }
-      return cached;
-    }
-
-    // Edge cache MISS: inspect tiny manifest.json first so matching ETags skip reading the .kwb blob
-    const manifest = await readManifestJson(env, cache, ctx);
+    // Check manifest.json first so matching ETags skip reading the .kwb blob
+    const manifest = await readManifestJson(env);
     const ver = manifest?.json?.files?.[kvKey]?.ver;
     const etag = ver ? `"${ver}"` : null;
     if (etag && ifNoneMatchMatches(ifNoneMatch, etag)) {
-      return notModifiedResponse(etag, "public, max-age=900");
+      return notModifiedResponse(etag, "no-store");
     }
 
     const gzStream = await env.WEATHER_KV.get(kvKey, { type: "stream" });
@@ -173,7 +129,7 @@ export default {
 
     const headers = {
       "Content-Type": "application/octet-stream",
-      "Cache-Control": "public, max-age=900",
+      "Cache-Control": "no-store",
       ...CORS_HEADERS,
     };
     if (etag) {
@@ -190,7 +146,6 @@ export default {
       response = new Response(plainStream, { headers });
     }
 
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
     if (request.method === "HEAD") {
       return new Response(null, { status: 200, headers });
     }

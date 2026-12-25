@@ -555,7 +555,12 @@ def build_blended_step(model_fields_dict, lats, lons):
     v10_arr = blend_key("v10", 0.0)
     gust_arr = np.maximum(blend_key("gust", 0.0), np.hypot(u10_arr, v10_arr))
     rain_arr = blend_key("rain", 0.0)
-    snow_arr = blend_key("snow", 0.0)
+    raw_snow = blend_key("snow", 0.0)
+    snow_arr = np.where(
+        np.isfinite(raw_snow),
+        (raw_snow >= (0.5 - 1e-6)).astype(np.float32),
+        np.nan,
+    )
     temp_arr = blend_key("temp", 27.0)
     cloud_arr = blend_key("cloud", 20.0)
     sun_arr = blend_key("sun", 0.0)

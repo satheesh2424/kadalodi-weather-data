@@ -1,5 +1,12 @@
 const ALLOWED_KWB_ROUTE = /^(glb_(blend|ecmwf|gdps|gfs)_d[12]\.kwb|reg_(blend|ecmwf|gdps|gfs)\.kwb)$/;
 
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const SLOT_MS = 3 * 60 * 60 * 1000;
+const PHASE_MS = 60 * 60 * 1000; // 01:00, 04:00, 07:00, 10:00, ... IST
+const FRESH_WINDOW_LEAD_MS = 70 * 60 * 1000; // cron 25 */3 * * * UTC (~65m before unlock) + 5m margin
+const STALE_MANIFEST_TTL_SEC = 120; // 2 min when any model file is still old
+const KWB_CACHE_TTL_SEC = 86400; // 24h (keyed by content-hash ?v=<ver>)
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Expose-Headers": "ETag",
@@ -52,7 +59,42 @@ function notModifiedResponse(etag, cacheControl) {
   return new Response(null, { status: 304, headers });
 }
 
-async function readManifestJson(env) {
+function computeManifestCacheTtlSec(manifestJson, nowMs) {
+  const istNow = nowMs + IST_OFFSET_MS;
+  const lastIstSlot = Math.floor((istNow - PHASE_MS) / SLOT_MS) * SLOT_MS + PHASE_MS;
+  const lastUnlockMs = lastIstSlot - IST_OFFSET_MS;
+  const nextUnlockMs = lastUnlockMs + SLOT_MS;
+
+  const files = manifestJson?.files;
+  const entries = files && typeof files === "object" ? Object.values(files) : [];
+  if (entries.length === 0) return STALE_MANIFEST_TTL_SEC;
+
+  const freshThresholdMs = lastUnlockMs - FRESH_WINDOW_LEAD_MS;
+  const allFilesFresh = entries.every((entry) => {
+    const ts = Date.parse(entry?.generatedAtUtc || "");
+    return Number.isFinite(ts) && ts >= freshThresholdMs;
+  });
+
+  if (!allFilesFresh) return STALE_MANIFEST_TTL_SEC;
+
+  const remainingSec = Math.floor((nextUnlockMs - nowMs) / 1000);
+  return Math.min(10800, Math.max(5, remainingSec));
+}
+
+async function readManifestJson(url, env, ctx) {
+  const cache = caches.default;
+  const cacheKey = new Request(`${url.origin}/manifest.json`, { method: "GET" });
+
+  try {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const rawText = await cached.text();
+      const json = JSON.parse(rawText);
+      const etag = cached.headers.get("ETag") || computeSimpleEtag(rawText);
+      return { text: rawText, etag, json };
+    }
+  } catch (_) {}
+
   const rawText = await env.WEATHER_KV.get("manifest.json", { type: "text" });
   if (!rawText) return null;
 
@@ -64,6 +106,18 @@ async function readManifestJson(env) {
   }
 
   const etag = computeSimpleEtag(rawText);
+  const ttlSec = computeManifestCacheTtlSec(json, Date.now());
+  const cacheResp = new Response(rawText, {
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${ttlSec}`,
+      "ETag": etag,
+    },
+  });
+  try {
+    ctx.waitUntil(cache.put(cacheKey, cacheResp).catch(() => {}));
+  } catch (_) {}
+
   return { text: rawText, etag, json };
 }
 
@@ -88,9 +142,9 @@ export default {
     const kvKey = url.pathname.replace(/^\/+/, "");
     const ifNoneMatch = request.headers.get("If-None-Match");
 
-    // Route 1: /manifest.json (no edge cache timer)
+    // Route 1: /manifest.json (smart edge cache; client always receives no-store)
     if (kvKey === "manifest.json") {
-      const manifest = await readManifestJson(env);
+      const manifest = await readManifestJson(url, env, ctx);
       if (!manifest) {
         return new Response("Manifest warming up", { status: 503, headers: CORS_HEADERS });
       }
@@ -114,17 +168,13 @@ export default {
     const acceptEncoding = request.headers.get("Accept-Encoding") || "";
     const clientSupportsGzip = acceptEncoding.toLowerCase().includes("gzip");
 
-    // Check manifest.json first so matching ETags skip reading the .kwb blob
-    const manifest = await readManifestJson(env);
-    const ver = manifest?.json?.files?.[kvKey]?.ver;
+    // Check manifest.json first so matching ETags and HEAD requests skip reading the .kwb blob
+    const manifest = await readManifestJson(url, env, ctx);
+    const fileMeta = manifest?.json?.files?.[kvKey];
+    const ver = fileMeta?.ver;
     const etag = ver ? `"${ver}"` : null;
     if (etag && ifNoneMatchMatches(ifNoneMatch, etag)) {
       return notModifiedResponse(etag, "no-store");
-    }
-
-    const gzStream = await env.WEATHER_KV.get(kvKey, { type: "stream" });
-    if (!gzStream) {
-      return new Response("Weather data warming up", { status: 503, headers: CORS_HEADERS });
     }
 
     const headers = {
@@ -136,20 +186,65 @@ export default {
       headers["ETag"] = etag;
     }
 
-    let response;
+    // HEAD requests avoid opening the .kwb KV stream
+    if (request.method === "HEAD") {
+      if (!fileMeta) {
+        return new Response("Weather data warming up", { status: 503, headers: CORS_HEADERS });
+      }
+      if (clientSupportsGzip) {
+        headers["Content-Encoding"] = "gzip";
+      }
+      return new Response(null, { status: 200, headers });
+    }
+
+    const cache = caches.default;
+    const kwbCacheKey = ver
+      ? new Request(`${url.origin}/${kvKey}?v=${encodeURIComponent(ver)}`, { method: "GET" })
+      : null;
+
+    let gzStream = null;
+    if (kwbCacheKey) {
+      try {
+        const cached = await cache.match(kwbCacheKey);
+        if (cached && cached.body) {
+          gzStream = cached.body;
+        }
+      } catch (_) {}
+    }
+
+    if (!gzStream) {
+      const kvStream = await env.WEATHER_KV.get(kvKey, { type: "stream" });
+      if (!kvStream) {
+        return new Response("Weather data warming up", { status: 503, headers: CORS_HEADERS });
+      }
+      if (kwbCacheKey) {
+        try {
+          const [toCache, toClient] = kvStream.tee();
+          gzStream = toClient;
+          // Store raw gzip bytes WITHOUT Content-Encoding so cache.match() returns them verbatim
+          const cacheResp = new Response(toCache, {
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Cache-Control": `public, max-age=${KWB_CACHE_TTL_SEC}`,
+              ...(etag ? { ETag: etag } : {}),
+            },
+          });
+          ctx.waitUntil(cache.put(kwbCacheKey, cacheResp).catch(() => {}));
+        } catch (_) {
+          gzStream = kvStream;
+        }
+      } else {
+        gzStream = kvStream;
+      }
+    }
+
     if (clientSupportsGzip) {
       headers["Content-Encoding"] = "gzip";
       // Prevent Cloudflare from double-gzipping pre-compressed KV bytes
-      response = new Response(gzStream, { headers, encodeBody: "manual" });
-    } else {
-      const plainStream = gzStream.pipeThrough(new DecompressionStream("gzip"));
-      response = new Response(plainStream, { headers });
+      return new Response(gzStream, { headers, encodeBody: "manual" });
     }
-
-    if (request.method === "HEAD") {
-      return new Response(null, { status: 200, headers });
-    }
-    return response;
+    const plainStream = gzStream.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(plainStream, { headers });
   },
 
   async scheduled(event, env, ctx) {
